@@ -77,6 +77,7 @@ The Windows interface-loading defect in v0.1.0 was **fixed in v0.1.1** and check
 - [First-agent guide](docs/FIRST_AGENT.md), for coding agents working on this repository
 - [Runbook](docs/runbook/00_INDEX.md): workflows, review, integration and host operations
 - [Remote access](docs/REMOTE_ACCESS.md) and [local inference](docs/INFERENCE.md)
+- [Provider terms and authentication](docs/PROVIDER_POLICY.md): what was checked for each coding CLI, and what is not
 - [Security boundaries](SECURITY.md), [contributing](CONTRIBUTING.md) and [release gates](docs/RELEASE.md)
 
 The project website is linked in this repository's About section.
