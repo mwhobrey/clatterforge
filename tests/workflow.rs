@@ -2781,6 +2781,43 @@ fn local_agent_worker_enforces_expected_artifact_digest_and_explicit_allowed_fil
 }
 
 #[test]
+fn local_agent_worker_rejects_an_oversized_context_manifest_without_loading_it_whole() {
+    let (_dir, dir_root) = canonical_tempdir();
+    let ws = dir_root.as_path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let manifest = dir_root.as_path().join("manifest.json");
+    // Valid JSON, but far over the 512 KiB bound.
+    let entries: Vec<String> = (0..40_000)
+        .map(|i| format!("sibling/file-{i:06}.rs"))
+        .collect();
+    fs::write(&manifest, serde_json::to_vec(&entries).unwrap()).unwrap();
+    assert!(fs::metadata(&manifest).unwrap().len() > 512 * 1024);
+    let args = vec![
+        "-p".to_string(),
+        "Update file".to_string(),
+        "--model".to_string(),
+        "gemma4:fixture".to_string(),
+        "--workspace".to_string(),
+        ws.to_string_lossy().into_owned(),
+        "--endpoint".to_string(),
+        "http://127.0.0.1:9".to_string(),
+        "--allowed-file".to_string(),
+        "a.txt".to_string(),
+        "--context-manifest".to_string(),
+        manifest.to_string_lossy().into_owned(),
+    ];
+    let error = clatterforge::agents::run_local_agent_worker(&args).unwrap_err();
+    assert!(
+        error.to_string().contains("context manifest exceeds"),
+        "{error:#}"
+    );
+    assert!(
+        !manifest.exists(),
+        "the worker removes the manifest it consumed"
+    );
+}
+
+#[test]
 fn quota_429_swaps_cli_to_equivalent_tier_and_board_sorts_most_recent_first() {
     use clatterforge::{
         agents::{AgyAgentPolicy, ModelTier},

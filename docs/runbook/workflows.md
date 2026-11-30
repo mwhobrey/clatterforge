@@ -30,7 +30,7 @@ clatterforge workflow-create --profile project-workflow `
   --acceptance "The protected acceptance suite passes"
 ```
 
-To run a worker on a local model instead of a vendor CLI, create its preset with `--local-executable <path to the clatterforge binary> --local-endpoint http://127.0.0.1:11434 --model <ollama model>`. The built-in local worker needs no account. It answers with whole-file replacements inside its approved scope, receives the other scopes' files and any frozen tests as read-only context, and may answer with a deferral.
+To run a worker on a local model instead of a vendor CLI, create its preset with `--local-executable <path to the clatterforge binary> --local-endpoint http://127.0.0.1:11434 --model <ollama model>`. The built-in local worker needs no account. It answers with whole-file replacements inside its approved scope, receives the other scopes' files and any frozen tests as read-only context, and may answer with a deferral. A deferral is only recorded, and so only routed, when the preset is bound to a specialist with `clatterforge agentlet-bind` (see [agentlets](agentlets.md)); a local worker with no binding that defers stops with `needs_work` and no obligation is recorded, so bind every local worker that should take part in cross-scope routing.
 
 The example configuration illustrates an Ollama `gemma4:26b` digest recorded in that file on loopback 11434. Inspect the actual runtime/model before provisioning a profile. Profiles snapshot configuration, repository identity and worker presets. Each new objective captures the current committed base; an existing approved workflow cannot drift to a newer commit. Create a new profile after a repository-identity, worker, verifier executable or model change. Existing local inference admission/reservation rules apply, independently of CLI execution.
 
@@ -69,6 +69,8 @@ Put a `testgen` specialist (see [agentlets](agentlets.md)) in the profile, scope
 3. Profile creation refuses a profile in which an implementing worker's editable files overlap the testgen worker's, so the two scopes stay disjoint.
 
 The host derives these results from its own measurements (what changed, what the verifier returned), never from worker output, so a worker cannot declare its own tests frozen.
+
+Continuing a `needs_work` workflow at its current checkpoint keeps the frozen contract. `board-retry --reset` is different: it restores the base commit, archives the earlier steps and approves the same workflow again, and the archived freeze no longer applies, so the testgen stage runs again and can write a replacement contract. Use it when the frozen contract itself is wrong.
 
 What this does not do: any verifier failure counts, so a test file with a syntax error can be frozen, after which no implementation can pass and the workflow ends at its step limit or escalates. There is one freeze per workflow. Changing the contract means a new workflow and a new approval, and nothing re-checks earlier work against the new one.
 

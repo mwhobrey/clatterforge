@@ -16,7 +16,7 @@
 //!
 //! Optional: `CLATTERFORGE_RHA_ENDPOINT` (default `http://127.0.0.1:11434`) and
 //! `CLATTERFORGE_RHA_MAX_STEPS` (default 6). A JSON report is written to
-//! `<out>/<model>/report.json`.
+//! `<out>/<model>-<unix seconds>/report.json`; earlier runs are never overwritten.
 
 use clatterforge::{
     agent_preset::AgentPresets,
@@ -101,9 +101,19 @@ fn rha_live_two_epoch_with_a_local_model() {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
+    // A fresh directory per run: earlier reports are evidence and are never overwritten, and two
+    // model names that slug alike cannot collide.
     let run_dir = clatterforge::repository::canonical(&{
-        let dir = out.join(&slug);
-        let _ = fs::remove_dir_all(&dir);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let dir = out.join(format!("{slug}-{stamp}"));
+        assert!(
+            !dir.exists(),
+            "run directory {} already exists",
+            dir.display()
+        );
         fs::create_dir_all(&dir).unwrap();
         dir
     })
@@ -215,7 +225,7 @@ fn rha_live_two_epoch_with_a_local_model() {
             "rha-live",
             "Implement parse_directive and ParseResult in parser.py and describe in consumer.py, as SPEC.md describes."
                 .into(),
-            "The executable tests in tests/ pass. They are run with `python -m unittest discover -s tests`              using only the Python standard library, so write unittest.TestCase classes and import              nothing that is not part of the standard library."
+            "The executable tests in tests/ pass. They are run with `python -m unittest discover -s tests`              using only the Python standard library, so write unittest.TestCase classes that import the project modules (parser, consumer) directly and import no third-party package."
             .into(),
         )
         .unwrap();
