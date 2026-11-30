@@ -341,6 +341,24 @@ impl Report {
             "deferred agentlet outcome requires at least one blocked_on_paths entry"
         );
         ensure!(
+            value.outcome != Outcome::Deferred
+                || value
+                    .next_objective
+                    .as_ref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+            "deferred agentlet outcome requires a next_objective describing the prerequisite change"
+        );
+        {
+            let mut seen = std::collections::BTreeSet::new();
+            ensure!(
+                value
+                    .blocked_on_paths
+                    .iter()
+                    .all(|p| seen.insert(p.to_ascii_lowercase())),
+                "blocked_on_paths must not repeat a path"
+            );
+        }
+        ensure!(
             value.outcome != Outcome::Completed
                 || value.findings.iter().all(|f| f.severity != Severity::Error),
             "completed agentlet result cannot contain blocking error findings"
@@ -746,7 +764,9 @@ mod tests {
             format!("{}{}", report(), report()),
             r#"{"schema_version":1,"outcome":"deferred","summary":"Waiting on upstream","findings":[],"next_objective":"Add ParseResult","blocked_on_paths":[]}"#.to_owned(),
             r#"{"schema_version":1,"outcome":"completed","summary":"Done","findings":[],"next_objective":null,"blocked_on_paths":["src/parser.rs"]}"#.to_owned(),
-            r#"{"schema_version":1,"outcome":"deferred","summary":"Waiting","findings":[],"next_objective":null,"blocked_on_paths":["../escape.rs"]}"#.to_owned(),
+            r#"{"schema_version":1,"outcome":"deferred","summary":"Waiting","findings":[],"next_objective":"Fix it","blocked_on_paths":["../escape.rs"]}"#.to_owned(),
+            r#"{"schema_version":1,"outcome":"deferred","summary":"Waiting","findings":[],"next_objective":null,"blocked_on_paths":["src/parser.rs"]}"#.to_owned(),
+            r#"{"schema_version":1,"outcome":"deferred","summary":"Waiting","findings":[],"next_objective":"Fix it","blocked_on_paths":["src/parser.rs","src/parser.rs"]}"#.to_owned(),
         ] {
             assert!(Report::parse(&text).is_err(), "{text}");
         }
