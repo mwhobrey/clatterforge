@@ -11,7 +11,7 @@ import tomllib
 
 ROOT_FILES = {'.coderabbit.yaml', '.gitattributes', '.gitignore', 'Cargo.toml', 'Cargo.lock', 'LICENSE', 'NOTICE',
               'THIRD_PARTY_NOTICES.md'}
-SOURCE_ROOTS = ('.github/', 'src/', 'edge/', 'protocol/', 'gui/', 'tests/', 'scripts/', 'licenses/', 'examples/', 'site/')
+SOURCE_ROOTS = ('.github/', 'src/', 'edge/', 'protocol/', 'gui/', 'tests/', 'benches/', 'scripts/', 'licenses/', 'examples/', 'site/')
 PUBLIC_DOCS = 'docs/public/tree/'
 # Development-only files under exported roots. Dependabot runs against the development
 # repository, where dependency updates are reviewed and then published by the sync; enabled on
