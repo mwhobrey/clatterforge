@@ -39,6 +39,7 @@ MAINTAINED = [
     'docs/public/tree/docs/ARCHITECTURE.md', 'docs/public/tree/docs/RELEASE.md',
     'docs/public/tree/docs/runbook/integration.md', 'docs/public/tree/docs/runbook/packaging.md',
     'docs/public/tree/docs/runbook/managed-host.md', 'docs/COWORKER_QUICKSTART.md',
+    'docs/public/tree/docs/PROVIDER_POLICY.md',
     'site/index.html',
 ]
 
