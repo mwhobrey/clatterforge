@@ -838,6 +838,9 @@ impl LocalAgentPolicy {
     }
 }
 
+const LOCAL_CONTEXT_MAX_BYTES: usize = 8 * 1024 * 1024;
+const LOCAL_CONTEXT_MANIFEST_MAX_BYTES: usize = 512 * 1024;
+
 /// Runs the built-in local-model coding worker (`clatterforge __local-agent-worker ...`).
 pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
     let flag = |name: &str| -> Option<String> {
@@ -872,6 +875,27 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
             if !trimmed.is_empty() && !context_files.iter().any(|existing| existing == trimmed) {
                 context_files.push(trimmed.to_string());
             }
+        } else if arg == "--context-manifest"
+            && let Some(val) = arg_iter.next()
+        {
+            // The host passes the read-only context list as one bounded JSON manifest so the
+            // command line cannot overflow; the worker consumes and removes it.
+            let raw =
+                fs::read(val).with_context(|| format!("cannot read context manifest {val}"))?;
+            let _ = fs::remove_file(val);
+            ensure!(
+                raw.len() <= LOCAL_CONTEXT_MANIFEST_MAX_BYTES,
+                "context manifest exceeds {LOCAL_CONTEXT_MANIFEST_MAX_BYTES} bytes"
+            );
+            let listed: Vec<String> =
+                serde_json::from_slice(&raw).context("invalid context manifest")?;
+            for item in listed {
+                let trimmed = item.trim();
+                if !trimmed.is_empty() && !context_files.iter().any(|existing| existing == trimmed)
+                {
+                    context_files.push(trimmed.to_string());
+                }
+            }
         }
     }
     if allowed_files.is_empty()
@@ -897,21 +921,38 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
         }
     }
 
+    let mut context_budget = LOCAL_CONTEXT_MAX_BYTES;
+    let mut read_bounded = |rel: &str, required: bool| -> Result<Option<String>> {
+        let Ok(full) = safe_file(&workspace, rel) else {
+            return Ok(None);
+        };
+        if !full.is_file() {
+            return Ok(None);
+        }
+        let len = fs::metadata(&full)?.len() as usize;
+        if len > context_budget {
+            ensure!(
+                !required,
+                "context file {rel} does not fit the local worker's {LOCAL_CONTEXT_MAX_BYTES}-byte context budget; narrow the scope or protected files"
+            );
+            return Ok(None);
+        }
+        let Ok(text) = fs::read_to_string(&full) else {
+            return Ok(None);
+        };
+        context_budget -= len;
+        Ok(Some(text))
+    };
     let mut file_context = serde_json::Map::new();
     for rel in &allowed_files {
-        if let Ok(full) = safe_file(&workspace, rel)
-            && full.is_file()
-            && let Ok(text) = fs::read_to_string(&full)
-        {
+        if let Some(text) = read_bounded(rel, true)? {
             file_context.insert(rel.clone(), serde_json::Value::String(text));
         }
     }
     let mut read_only_context = serde_json::Map::new();
     for rel in &context_files {
         if !allowed_files.iter().any(|a| a == rel)
-            && let Ok(full) = safe_file(&workspace, rel)
-            && full.is_file()
-            && let Ok(text) = fs::read_to_string(&full)
+            && let Some(text) = read_bounded(rel, true)?
         {
             read_only_context.insert(rel.clone(), serde_json::Value::String(text));
         }
@@ -1046,6 +1087,15 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
         .context("local model did not return a single JSON object")?;
     let parsed: serde_json::Value = serde_json::from_str(extracted)?;
 
+    if parsed.get("outcome").and_then(|o| o.as_str()) == Some("deferred") {
+        ensure!(
+            parsed
+                .get("files")
+                .and_then(|f| f.as_array())
+                .is_none_or(|f| f.is_empty()),
+            "a deferral must not include file edits"
+        );
+    }
     if let Some(files) = parsed.get("files").and_then(|f| f.as_array()) {
         for file_edit in files {
             let path_str = file_edit
@@ -2638,11 +2688,23 @@ impl Agents {
                     }
                 }
             }
-            for ctx_path in context_set {
-                if !task.assignment.spec.allowed_files.contains(&ctx_path) {
-                    command.args.push("--context-file".into());
-                    command.args.push(ctx_path);
-                }
+            let context_paths: Vec<String> = context_set
+                .into_iter()
+                .filter(|p| !task.assignment.spec.allowed_files.contains(p))
+                .collect();
+            if !context_paths.is_empty() {
+                let manifest = std::env::temp_dir().join(format!(
+                    "clatterforge-context-{}.json",
+                    uuid::Uuid::new_v4()
+                ));
+                let bytes = serde_json::to_vec(&context_paths)?;
+                ensure!(
+                    bytes.len() <= LOCAL_CONTEXT_MANIFEST_MAX_BYTES,
+                    "protected and sibling context file list exceeds {LOCAL_CONTEXT_MANIFEST_MAX_BYTES} bytes"
+                );
+                fs::write(&manifest, bytes)?;
+                command.args.push("--context-manifest".into());
+                command.args.push(manifest.to_string_lossy().into_owned());
             }
         }
         if matches!(task.assignment.backend, AgentBackend::Codex(_))
@@ -2782,6 +2844,23 @@ impl Agents {
                 id,
                 AgentStatus::NeedsWork,
                 Some(format!("{error:#}; no automatic replay")),
+            );
+        }
+        if task.assignment.spec.agentlet.is_none()
+            && matches!(task.assignment.backend, AgentBackend::Local(_))
+            && crate::agentlet::report_from_receipt(&task.assignment.backend, &receipt)
+                .is_ok_and(|r| r.outcome == crate::agentlet::Outcome::Deferred)
+        {
+            // Without a specialist binding the host would drop the report and let the child
+            // reach review with no recorded obligation, so an unbound deferral is a failure.
+            self.retain_partial_patch(id)?;
+            return self.finish(
+                id,
+                AgentStatus::NeedsWork,
+                Some(
+                    "local worker deferred but has no agentlet binding to record the obligation; no automatic replay"
+                        .into(),
+                ),
             );
         }
         if task.assignment.spec.agentlet.is_some() {

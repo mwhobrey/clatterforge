@@ -5727,6 +5727,8 @@ fn rha_two_epoch_testgen_and_deferral_execute_end_to_end_and_protect_frozen_test
             "-c",
             "user.email=fixture@example.com",
             "-c",
+            "core.hooksPath=",
+            "-c",
             "commit.gpgsign=false",
             "commit",
             "-m",
