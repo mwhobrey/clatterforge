@@ -32,6 +32,8 @@ A restarted supervisor adopts or reconciles only processes whose PID and start t
 
 Versioned [agentlets](runbook/agentlets.md) bind specialist instructions and strict result contracts to the existing CLI workers. Their definitions and capabilities enter the assignment digest. Required reviewer reports must match the final candidate tree; later candidate changes require another review. Reports are untrusted specialist evidence and cannot authorize additional tools or source integration.
 
+A specialist that cannot proceed inside its scope reports `deferred`, and a `testgen` specialist's tests become protected for the stages after it (see [agentlets](runbook/agentlets.md) and [workflows](runbook/workflows.md#test-contract-first)). Both draw on Andy Funke's RHA, credited in the README.
+
 Repository leases coordinate cooperating operations. Worktrees isolate Git state, not OS capabilities. Job Objects (Windows) and process groups (Linux, macOS) bound owned process lifetime, not files, credentials or networking. Unknown owners/results remain uncertain after restart; no model or worker is automatically replayed.
 
 An accepted result leaves the forge only through one of two separate operator actions. Neither runs automatically, and no grant, schedule, model decision or MCP tool can invoke either:
