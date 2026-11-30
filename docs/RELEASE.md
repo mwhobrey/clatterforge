@@ -35,7 +35,7 @@ These remain separate validation and distribution obligations.
 
 ## Every release
 
-1. Re-read the Antigravity pages listed in the [provider policy](PROVIDER_POLICY.md#google-antigravity-agy), add a line to its review log and act on any change. Cursor, Codex and Claude are due for a re-read at the same time. Keep this edit for the release change below, so the tagged source contains the review.
+1. Re-read the pages listed in the [provider policy](PROVIDER_POLICY.md) for all four providers (Antigravity, Cursor, Codex and Claude). For each one, update its review date and findings and add a line to the review log, then act on any change. A policy that still shows an old review date for a provider you re-read is wrong. Keep this edit for the release change below, so the tagged source contains the review.
 2. Prepare the release change: bump `version` in `gui/src-tauri/tauri.conf.json` and, if dependencies changed, regenerate the [third-party notices](../THIRD_PARTY_NOTICES.md) with `python scripts/collect-third-party-notices.py`. Commit both together with the review-log line, merge, and confirm CI is green on `main`. The notices and the review log must be in the tagged source, so they come before the tag.
 3. Push the tag `v<version>`. The release workflow builds every platform and creates a **draft** release; nothing is public yet.
 4. The release workflow installs each artifact and runs the installed-artifact smoke test before uploading; a failure stops the draft. Building, generating an installer and installing it do not show the app works.

@@ -72,7 +72,7 @@ The host derives these results from its own measurements (what changed, what the
 
 Continuing a `needs_work` workflow at its current checkpoint keeps the frozen contract. `board-retry --reset` is different: it restores the base commit, archives the earlier steps and approves the same workflow again, and the archived freeze no longer applies, so the testgen stage runs again and can write a replacement contract. Use it when the frozen contract itself is wrong.
 
-What this does not do: any verifier failure counts, so a test file with a syntax error can be frozen, after which no implementation can pass and the workflow ends at its step limit or escalates. There is one freeze per workflow. Changing the contract means a new workflow and a new approval, and nothing re-checks earlier work against the new one.
+What this does not do: any verifier failure counts, so a test file with a syntax error can be frozen, after which no implementation can pass and the workflow ends at its step limit or escalates. There is one freeze per workflow. Changing the contract means `board-retry --reset` on the same workflow (described above) or a new workflow, either way with a new approval, and nothing re-checks earlier work against the new one.
 
 ## Planning in a desktop chat app
 
