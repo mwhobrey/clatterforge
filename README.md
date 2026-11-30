@@ -82,6 +82,10 @@ The Windows interface-loading defect in v0.1.0 was **fixed in v0.1.1** and check
 
 The project website is linked in this repository's About section.
 
+## Acknowledgements
+
+The cross-scope deferral and the test-contract-first flow draw on Andy Funke's RHA (Recursive Healing Algorithm). Thank you, Andy, for sharing the design.
+
 ## License
 
 Clatterforge is licensed under [Apache-2.0](LICENSE), with attribution in [NOTICE](NOTICE). Dependencies keep their own terms; [third-party notices](THIRD_PARTY_NOTICES.md) collect them. Model weights and external CLI tools are installed and licensed separately.

@@ -36,9 +36,26 @@ clatterforge workflow-create --profile project-specialists --objective "Your obj
 
 Edit the illustrative model/hardware configuration for your host before creating the profile. Approve the returned assignment digest/revision, then run it through the ordinary [workflow controls](workflows.md). HTTP/MCP clients still use `workflow-v1` and the named profile; they cannot import definitions or change the approved catalog. In the UI, inspect **Approved specialists**, pending reviews, individual findings and actual worker routing receipts.
 
-Gemma receives specialist purpose/capability/version, prior reports and verifier evidence. CLI workers receive a versioned objective/acceptance/repository input and operate in the existing shared worktree. Reports contain outcome (`completed`, `needs_work`, `blocked`), summary, findings (`severity`, `message`) and an optional next objective. Host verification and human acceptance remain separate.
+Gemma receives specialist purpose/capability/version, prior reports and verifier evidence. CLI workers receive a versioned objective/acceptance/repository input and operate in the existing shared worktree. Reports contain outcome (`completed`, `needs_work`, `blocked`, `deferred`), summary, findings (`severity`, `message`), an optional next objective and, for `deferred` only, `blocked_on_paths`. Host verification and human acceptance remain separate.
 
 A reviewer with `completion_gate: true` must report completed with passing independent verification on the final candidate tree. Further candidate changes require a fresh review. A passing verifier cannot override a blocked report. Malformed reports, false-success error findings, missing terminal CLI events, truncated output, scope violations and evidence tampering stop advancement with retained evidence; no worker is automatically replayed.
+
+## Deferring to another scope
+
+A worker confined to one file scope sometimes cannot finish because a file in another approved scope is not ready: a consumer needs an interface the parser does not expose yet. Instead of editing outside its boundary or reporting a failure, it reports outcome `deferred` with `blocked_on_paths` (one or more relative paths, allowed only with `deferred`) and a `next_objective` that says what the prerequisite must provide.
+
+With the built-in router (`builtin:router-v1`) the host then:
+
+- runs the approved worker whose editable list names one of those paths, with the prerequisite objective attached;
+- wakes the deferred worker again once that stage has run successfully inside its own boundary;
+- refuses to finish the workflow while any deferral is unresolved; and
+- escalates to you when no approved worker covers the blocked path, or when the same worker defers a second time on the same paths, because the prerequisite did not deliver.
+
+Limits: paths are matched exactly against the workers' editable lists, stages run one at a time, and "prerequisite satisfied" means its stage ran inside its boundary, not that checks specific to that worker passed (a workflow has one verifier, not one per worker). Deferral is not acceptance: the final verifier result and human review still decide.
+
+## Test-contract specialists
+
+A definition with capability `testgen` authors the executable tests before any implementation exists. It may list up to 16 `error_grammars`, each non-empty and at most 512 bytes: short descriptions of failure classes the tests must cover, such as "assert behavior on empty and boundary input" or "never define inline mock implementations of the code under test". They are added to the worker's prompt as guidance. Nothing checks the tests against the grammars. What the host does check is described in [test contract first](workflows.md#test-contract-first). Only `testgen` definitions may declare error grammars, and `examples/agentlets/testgen.json` is a starting point.
 
 ## Security and limits
 
