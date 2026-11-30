@@ -36,10 +36,11 @@ These remain separate validation and distribution obligations.
 ## Every release
 
 1. Prepare the release change: bump `version` in `gui/src-tauri/tauri.conf.json` and, if dependencies changed, regenerate the [third-party notices](../THIRD_PARTY_NOTICES.md) with `python scripts/collect-third-party-notices.py`. Commit both together, merge, and confirm CI is green on `main`. The notices must be in the tagged source, so they come before the tag.
-2. Push the tag `v<version>`. The release workflow builds every platform and creates a **draft** release; nothing is public yet.
-3. The release workflow installs each artifact and runs the installed-artifact smoke test before uploading; a failure stops the draft. Building, generating an installer and installing it do not show the app works.
-4. On a real Windows desktop, install the draft's Windows installer and run the smoke test there; it must report `native-webview` and pass, because CI can only check the served UI on Windows.
-5. Publish the draft. That makes `releases/latest/download/latest.json` live for installed apps.
+2. Re-read the Antigravity pages listed in the [provider policy](PROVIDER_POLICY.md#google-antigravity-agy), add a line to its review log and act on any change. Cursor, Codex and Claude are due for a re-read at the same time.
+3. Push the tag `v<version>`. The release workflow builds every platform and creates a **draft** release; nothing is public yet.
+4. The release workflow installs each artifact and runs the installed-artifact smoke test before uploading; a failure stops the draft. Building, generating an installer and installing it do not show the app works.
+5. On a real Windows desktop, install the draft's Windows installer and run the smoke test there; it must report `native-webview` and pass, because CI can only check the served UI on Windows.
+6. Publish the draft. That makes `releases/latest/download/latest.json` live for installed apps.
 
 The [packaging runbook](runbook/packaging.md) describes the workflow, its required secrets and local builds.
 
