@@ -855,6 +855,7 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
     // Collect explicitly passed `--allowed-file <path>` flags first (`O2`), falling back to
     // prompt extraction only when invoked manually without explicit flags.
     let mut allowed_files: Vec<String> = Vec::new();
+    let mut context_files: Vec<String> = Vec::new();
     let mut arg_iter = args.iter();
     while let Some(arg) = arg_iter.next() {
         if arg == "--allowed-file"
@@ -863,6 +864,13 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
             let trimmed = val.trim();
             if !trimmed.is_empty() && !allowed_files.iter().any(|existing| existing == trimmed) {
                 allowed_files.push(trimmed.to_string());
+            }
+        } else if arg == "--context-file"
+            && let Some(val) = arg_iter.next()
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !context_files.iter().any(|existing| existing == trimmed) {
+                context_files.push(trimmed.to_string());
             }
         }
     }
@@ -898,12 +906,26 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
             file_context.insert(rel.clone(), serde_json::Value::String(text));
         }
     }
+    let mut read_only_context = serde_json::Map::new();
+    for rel in &context_files {
+        if !allowed_files.iter().any(|a| a == rel)
+            && let Ok(full) = safe_file(&workspace, rel)
+            && full.is_file()
+            && let Ok(text) = fs::read_to_string(&full)
+        {
+            read_only_context.insert(rel.clone(), serde_json::Value::String(text));
+        }
+    }
 
-    let system_prompt = "You are a local coding worker inside Clatterforge. Return ONLY one JSON object with no markdown fences or extra commentary: {\"summary\":\"what you changed\",\"files\":[{\"path\":\"relative/path\",\"contents\":\"full new file contents\"}]}. Only edit files in the allowed_files list.";
+    let system_prompt = "You are a local coding worker inside Clatterforge. Return ONLY one JSON object with no markdown fences or extra commentary:\n\
+        - To implement changes within your allowed_files: {\"outcome\":\"completed\",\"summary\":\"what you changed\",\"files\":[{\"path\":\"relative/path\",\"contents\":\"full new file contents\"}]}\n\
+        - If you cannot implement your allowed_files because a prerequisite file in read_only_context has an outdated or unimplemented stub interface that must be updated first, defer by returning: {\"outcome\":\"deferred\",\"summary\":\"why you are deferring\",\"blocked_on_paths\":[\"relative/path/in/read_only_context\"],\"next_objective\":\"what the prerequisite file must implement\",\"files\":[]}\n\
+        Only edit files in the allowed_files list.";
     let user_payload = serde_json::json!({
         "task_prompt": prompt,
         "allowed_files": allowed_files,
         "current_files": file_context,
+        "read_only_context": read_only_context,
     });
 
     let base_endpoint = endpoint.trim_end_matches('/');
@@ -1048,13 +1070,41 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
         .get("summary")
         .and_then(|s| s.as_str())
         .unwrap_or("Completed local-model file edits");
-    let report = serde_json::json!({
-        "schema_version": 1,
-        "outcome": "completed",
-        "summary": summary,
-        "findings": [],
-        "next_objective": null
-    })
+    let raw_outcome = parsed
+        .get("outcome")
+        .and_then(|o| o.as_str())
+        .unwrap_or("completed");
+    let blocked_on_paths: Vec<String> = parsed
+        .get("blocked_on_paths")
+        .and_then(|b| b.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let next_objective = parsed
+        .get("next_objective")
+        .and_then(|n| n.as_str())
+        .map(str::to_string);
+    let report = if raw_outcome == "deferred" && !blocked_on_paths.is_empty() {
+        serde_json::json!({
+            "schema_version": 1,
+            "outcome": "deferred",
+            "summary": summary,
+            "findings": [],
+            "next_objective": next_objective,
+            "blocked_on_paths": blocked_on_paths
+        })
+    } else {
+        serde_json::json!({
+            "schema_version": 1,
+            "outcome": raw_outcome,
+            "summary": summary,
+            "findings": [],
+            "next_objective": next_objective
+        })
+    }
     .to_string();
     println!(
         "{}",
@@ -2579,6 +2629,20 @@ impl Agents {
             for allowed in &task.assignment.spec.allowed_files {
                 command.args.push("--allowed-file".into());
                 command.args.push(allowed.clone());
+            }
+            let mut context_set: Vec<String> = task.assignment.spec.verification_files.clone();
+            if let Some(shared) = &task.assignment.shared_workspace {
+                for cand in &shared.candidate_scope {
+                    if !context_set.contains(cand) {
+                        context_set.push(cand.clone());
+                    }
+                }
+            }
+            for ctx_path in context_set {
+                if !task.assignment.spec.allowed_files.contains(&ctx_path) {
+                    command.args.push("--context-file".into());
+                    command.args.push(ctx_path);
+                }
             }
         }
         if matches!(task.assignment.backend, AgentBackend::Codex(_))
