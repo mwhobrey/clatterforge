@@ -10,6 +10,7 @@
 - [Managed host](managed-host.md)
 - [Packaging and updates](packaging.md)
 - [Windows CLI adapters](windows-cli.md)
+- [Provider terms and authentication](../PROVIDER_POLICY.md)
 - [Git workflow](git.md)
 - [Local inference](../INFERENCE.md)
 - [Remote access](../REMOTE_ACCESS.md)
