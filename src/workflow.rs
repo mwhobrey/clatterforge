@@ -325,6 +325,35 @@ impl Profile {
                 self.max_steps >= 2 + gate_count,
                 "workflow step budget cannot fit the testgen stage, a codegen stage and the required reviews"
             );
+            // Once the contract freezes, every later stage also protects the testgen files.
+            // A stage already at the protected-file maximum could never make room for them, and
+            // retrying the same assignment would not help, so refuse the profile up front.
+            let contract_files: Vec<&String> = self
+                .workers
+                .iter()
+                .filter(|w| is_testgen_worker(w))
+                .flat_map(|w| w.preset.allowed_files.iter())
+                .collect();
+            for worker in self.workers.iter().filter(|w| !is_testgen_worker(w)) {
+                let additional = contract_files
+                    .iter()
+                    .filter(|f| {
+                        !worker
+                            .preset
+                            .verification_files
+                            .iter()
+                            .any(|v| v.eq_ignore_ascii_case(f))
+                    })
+                    .count();
+                ensure!(
+                    worker.preset.verification_files.len() + additional
+                        <= crate::agents::MAX_VERIFICATION_FILES,
+                    "worker '{}' cannot also protect the frozen testgen contract files: its protected files plus {} contract files exceed the {} file maximum",
+                    worker.preset.name,
+                    additional,
+                    crate::agents::MAX_VERIFICATION_FILES
+                );
+            }
         }
         Ok(())
     }
@@ -702,26 +731,38 @@ fn pending_deferred_obligations<'a>(
             continue;
         };
         let deferred_scope = &deferred_worker.preset.allowed_files;
-        let resolved_later = steps[idx + 1..].iter().any(|later| {
-            is_completed_stage(later)
-                && worker_for(&later.worker)
-                    .is_some_and(|lw| &lw.preset.allowed_files == deferred_scope)
-        });
-        if resolved_later {
+        let blocked_paths = step_deferred_blocked_paths(step);
+        // Scan forward in stage order. The obligation is cleared only by a completed stage in
+        // the deferred scope that comes after a completed stage covering every blocked path; a
+        // rerun before the prerequisites exist does not count, whatever planner chose it.
+        let mut covered: BTreeSet<&str> = BTreeSet::new();
+        let mut resolved = false;
+        for later in &steps[idx + 1..] {
+            if !is_completed_stage(later) {
+                continue;
+            }
+            let Some(later_worker) = worker_for(&later.worker) else {
+                continue;
+            };
+            if &later_worker.preset.allowed_files == deferred_scope {
+                if blocked_paths.iter().all(|p| covered.contains(p.as_str())) {
+                    resolved = true;
+                    break;
+                }
+            } else {
+                for path in &blocked_paths {
+                    if later_worker.preset.allowed_files.iter().any(|a| a == path) {
+                        covered.insert(path.as_str());
+                    }
+                }
+            }
+        }
+        if resolved {
             continue;
         }
-        let blocked_paths = step_deferred_blocked_paths(step);
         let uncovered: Vec<String> = blocked_paths
             .iter()
-            .filter(|path| {
-                !steps[idx + 1..].iter().any(|later| {
-                    is_completed_stage(later)
-                        && worker_for(&later.worker).is_some_and(|lw| {
-                            &lw.preset.allowed_files != deferred_scope
-                                && lw.preset.allowed_files.iter().any(|a| a == *path)
-                        })
-                })
-            })
+            .filter(|p| !covered.contains(p.as_str()))
             .cloned()
             .collect();
         pending.push((step, deferred_worker, blocked_paths, uncovered));
@@ -768,10 +809,37 @@ fn epoch_guard_violation(profile: &Profile, steps: &[Step], decision: &Decision)
             }
             None
         }
-        Decision::Finish { .. } if has_testgen && !frozen => Some(
-            "cannot finish without an established, frozen test contract from the testgen stage"
-                .into(),
-        ),
+        Decision::Finish { .. } if has_testgen => {
+            let Some((frozen_step, _)) = frozen_testgen_contract(profile, steps) else {
+                return Some(
+                    "cannot finish without an established, frozen test contract from the testgen stage"
+                        .into(),
+                );
+            };
+            // A reviewer that completes after the freeze does not stand in for the code the
+            // contract exists to check, so a completed codegen stage must follow the freeze.
+            let codegen_after_freeze = steps
+                .iter()
+                .skip_while(|s| !std::ptr::eq(*s, frozen_step))
+                .skip(1)
+                .any(|s| {
+                    is_completed_stage(s)
+                        && profile
+                            .workers
+                            .iter()
+                            .find(|w| w.preset.name == s.worker)
+                            .is_some_and(|w| {
+                                !is_testgen_worker(w)
+                                    && w.preset.agentlet.as_ref().is_none_or(|a| {
+                                        a.capability != crate::agentlet::Capability::Review
+                                    })
+                            })
+                });
+            (!codegen_after_freeze).then(|| {
+                "cannot finish before a completed codegen stage follows the frozen test contract"
+                    .into()
+            })
+        }
         _ => None,
     }
 }
@@ -2261,21 +2329,45 @@ pub fn plan_next_decision_with_scoreboard(
             .collect();
         let dispatchable =
             |scope: &&Vec<String>| !(contract_frozen && testgen_scopes.contains(scope));
-        let obligation_scope = pending_deferred_obligations(profile, &w.steps)
+        let obligation = pending_deferred_obligations(profile, &w.steps)
             .into_iter()
-            .next()
-            .and_then(|(_, deferred_worker, _, uncovered)| {
-                if uncovered.is_empty() {
-                    Some(deferred_worker.preset.allowed_files.clone())
-                } else {
-                    find_prerequisite_worker_for_deferral(
-                        profile,
-                        &deferred_worker.preset.allowed_files,
-                        &uncovered,
-                    )
-                    .map(|prereq| prereq.preset.allowed_files.clone())
-                }
-            });
+            .next();
+        let obligation_scope =
+            obligation
+                .as_ref()
+                .and_then(|(_, deferred_worker, _, uncovered)| {
+                    if uncovered.is_empty() {
+                        Some(deferred_worker.preset.allowed_files.clone())
+                    } else {
+                        find_prerequisite_worker_for_deferral(
+                            profile,
+                            &deferred_worker.preset.allowed_files,
+                            uncovered,
+                        )
+                        .map(|prereq| prereq.preset.allowed_files.clone())
+                    }
+                });
+        // The resumed dispatch carries the same instruction the normal deferral route would
+        // have given, so the prerequisite worker is told what to implement.
+        let obligation_note = obligation_scope.as_ref().and_then(|_| {
+            obligation
+                .as_ref()
+                .and_then(|(step, deferred_worker, blocked, uncovered)| {
+                    if uncovered.is_empty() {
+                        Some(format!(
+                            "\n\n[Resuming deferred obligation on '{}' after prerequisite paths {:?} were updated.]",
+                            deferred_worker.preset.name, blocked
+                        ))
+                    } else {
+                        step_deferred_prerequisite_objective(step).map(|note| {
+                            format!(
+                                "\n\n[Deferred prerequisite requested by '{}' (blocked on {:?}): {}]",
+                                deferred_worker.preset.name, uncovered, note
+                            )
+                        })
+                    }
+                })
+        });
         let target_scope = obligation_scope
             .or_else(|| {
                 distinct_scopes
@@ -2317,8 +2409,11 @@ pub fn plan_next_decision_with_scoreboard(
                 .iter()
                 .position(|s| s == &target_worker.preset.allowed_files)
                 .unwrap_or(0);
-            let stage_objective =
+            let mut stage_objective =
                 scoped_stage_objective(w, target_worker, &distinct_scopes, scope_idx);
+            if let Some(note) = &obligation_note {
+                stage_objective.push_str(note);
+            }
             let verb = if w.steps.is_empty() && w.archived_steps.is_empty() {
                 "classified initial stage"
             } else if !w.archived_steps.is_empty() && active_steps.is_empty() {
@@ -2519,10 +2614,12 @@ pub fn plan_next_decision_with_scoreboard(
                 objective: stage_objective,
                 acceptance: w.assignment.acceptance.clone(),
                 rationale: format!(
-                    "builtin:router-v1 routing deferred obligation from '{}' (blocked on {:?}) to prerequisite scope {:?} via '{}' ({}, {})",
+                    // Counts, not path lists: the full lists stay in the structured report and
+                    // the scope evidence, and path text must not push the rationale past its limit.
+                    "builtin:router-v1 routing deferred obligation from '{}' (blocked on {} path(s)) to a prerequisite scope of {} file(s) via '{}' ({}, {})",
                     last.worker,
-                    blocked_paths,
-                    target_worker.preset.allowed_files,
+                    blocked_paths.len(),
+                    target_worker.preset.allowed_files.len(),
                     preset.name,
                     model,
                     complexity.as_str()
@@ -2575,10 +2672,10 @@ pub fn plan_next_decision_with_scoreboard(
                 objective: stage_objective,
                 acceptance: w.assignment.acceptance.clone(),
                 rationale: format!(
-                    "builtin:router-v1 waking deferred obligation on '{}' (scope {:?}) after prerequisite {:?} completed ({}, {})",
+                    "builtin:router-v1 waking deferred obligation on '{}' (scope of {} file(s)) after {} prerequisite path(s) completed ({}, {})",
                     deferred_step.worker,
-                    target_worker.preset.allowed_files,
-                    blocked_paths,
+                    target_worker.preset.allowed_files.len(),
+                    blocked_paths.len(),
                     model,
                     complexity.as_str()
                 ),
@@ -7076,6 +7173,14 @@ mod tests {
             }
         }
 
+        // Finishing right after the freeze, or after only a reviewer, is refused for any planner.
+        let finish = Decision::Finish {
+            summary: "done".into(),
+        };
+        let reason = epoch_guard_violation(&profile, &wf.steps, &finish)
+            .expect("a frozen contract without a codegen stage must not finish");
+        assert!(reason.contains("completed codegen stage"), "{reason}");
+
         // Codegen-worker implements src/parser.py and passes the frozen test contract -> Finish!
         wf.steps.push(Step {
             worker: "codegen-worker".into(),
@@ -7097,6 +7202,7 @@ mod tests {
             checkpoint: None,
         });
 
+        assert!(epoch_guard_violation(&profile, &wf.steps, &finish).is_none());
         match plan_next_decision(&wf) {
             Decision::Finish { summary } => {
                 assert!(summary.contains("3 stage(s)"), "got: {summary}");
@@ -7105,5 +7211,127 @@ mod tests {
                 panic!("expected Finish after codegen satisfied frozen contract, got {other:?}")
             }
         }
+    }
+
+    #[test]
+    fn a_rerun_before_the_prerequisites_ran_does_not_clear_the_obligation() {
+        let (_dir, mut wf) = deferral_workflow();
+        wf.steps.push(deferral_step(
+            "consumer-worker",
+            "t1",
+            &["src/parser.rs", "src/other.rs"],
+        ));
+        // A planner reruns the deferring worker before any prerequisite stage ran.
+        wf.steps.push(completed_step("consumer-worker", "t2"));
+        let pending = pending_deferred_obligations(&wf.assignment.profile, &wf.steps);
+        assert_eq!(
+            pending.len(),
+            1,
+            "an early rerun must not resolve the deferral"
+        );
+        assert_eq!(pending[0].3.len(), 2, "nothing is covered yet");
+        // Only a rerun after the covering stages counts.
+        wf.steps.push(completed_step("parser-worker", "t3"));
+        wf.steps.push(completed_step("consumer-worker", "t4"));
+        let pending = pending_deferred_obligations(&wf.assignment.profile, &wf.steps);
+        assert_eq!(
+            pending[0].3,
+            vec!["src/other.rs".to_string()],
+            "src/other.rs still has no covering stage, so the obligation stands"
+        );
+    }
+
+    #[test]
+    fn a_testgen_profile_whose_stage_cannot_protect_the_contract_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]).unwrap();
+        fs::write(repo.join("Cargo.toml"), "[package]\nname = \"w\"\n").unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .unwrap();
+        let repo = crate::repository::canonical(&repo).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let worker = |name: &str, files: &[&str], protected: usize, def| Worker {
+            preset: AgentPreset {
+                name: name.into(),
+                repository: repo.clone(),
+                backend: crate::agents::AgentBackend::Agy(crate::agents::AgyAgentPolicy {
+                    executable: crate::codex::Executable::new(&exe).unwrap(),
+                    version: "1.5.3".into(),
+                    model: "gemini-4-argon-medium".into(),
+                }),
+                allowed_files: files.iter().map(|f| f.to_string()).collect(),
+                verification_files: (0..protected).map(|i| format!("p{i}.txt")).collect(),
+                verify_executable: exe.clone(),
+                verify_args: vec![],
+                generation_timeout_ms: 5_000,
+                generation_idle_timeout_ms: None,
+                verification_timeout_ms: 5_000,
+                created_by: "test".into(),
+                created_at: 1,
+                agentlet: Some(def),
+                tier: Some(ModelTier::Standard),
+                allowed_models: vec!["gemini-4-argon-medium".into()],
+                soft_timeouts: false,
+                sandbox: None,
+                env_passthrough: Vec::new(),
+            },
+            purpose: format!("{name} specialist"),
+        };
+        let profile = |codegen_protected: usize| Profile {
+            name: "capacity".into(),
+            repository: Repository::inspect(&repo).unwrap(),
+            inference: builtin_router_config(&state),
+            verifier: crate::codex::PinnedCommand {
+                executable: crate::codex::Executable::new(&exe).unwrap(),
+                args: vec![],
+            },
+            workers: vec![
+                worker(
+                    "codegen-worker",
+                    &["src/parser.py"],
+                    codegen_protected,
+                    crate::onboard::standard_implementer_definition(),
+                ),
+                worker(
+                    "testgen-worker",
+                    &["tests/test_contract.py"],
+                    codegen_protected,
+                    crate::onboard::standard_testgen_definition(),
+                ),
+            ],
+            max_steps: 5,
+            decision_timeout_ms: 5_000,
+            created_by: "test".into(),
+            require_clean_checkout: false,
+        };
+        profile(crate::agents::MAX_VERIFICATION_FILES - 1)
+            .validate()
+            .unwrap();
+        let error = profile(crate::agents::MAX_VERIFICATION_FILES)
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("cannot also protect the frozen testgen contract files"),
+            "{error}"
+        );
     }
 }
