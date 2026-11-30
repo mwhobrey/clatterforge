@@ -589,6 +589,11 @@ enum Commands {
         codex_home: Option<PathBuf>,
         #[arg(long)]
         agy_executable: Option<PathBuf>,
+        /// Pin the built-in local-model worker (this clatterforge binary) against an Ollama endpoint.
+        #[arg(long)]
+        local_executable: Option<PathBuf>,
+        #[arg(long, default_value = "http://127.0.0.1:11434")]
+        local_endpoint: String,
         /// Comma-separated, relative to the repository - the agent may only edit these.
         #[arg(long, value_delimiter = ',')]
         allowed_files: Vec<String>,
@@ -2176,6 +2181,8 @@ fn agent_preset_command(cli: &Cli) -> Result<bool> {
             codex_executable,
             codex_home,
             agy_executable,
+            local_executable,
+            local_endpoint,
             allowed_files,
             verification_files,
             verify_executable,
@@ -2192,11 +2199,12 @@ fn agent_preset_command(cli: &Cli) -> Result<bool> {
                 codex_executable,
                 codex_home,
                 agy_executable,
+                local_executable,
             ) {
-                (Some(node), Some(index_js), None, None, None) => AgentBackend::CursorAgent(
+                (Some(node), Some(index_js), None, None, None, None) => AgentBackend::CursorAgent(
                     CursorAgentPolicy::inspect(node, index_js, model.clone())?,
                 ),
-                (None, None, Some(executable), Some(home), None) => {
+                (None, None, Some(executable), Some(home), None, None) => {
                     let verifier = PinnedCommand {
                         executable: Executable::new(verify_executable)?,
                         args: verify_args.clone(),
@@ -2208,11 +2216,19 @@ fn agent_preset_command(cli: &Cli) -> Result<bool> {
                         verifier,
                     )?)
                 }
-                (None, None, None, None, Some(executable)) => {
+                (None, None, None, None, Some(executable), None) => {
                     AgentBackend::Agy(AgyAgentPolicy::inspect(executable, model.clone())?)
                 }
+                (None, None, None, None, None, Some(executable)) => {
+                    AgentBackend::Local(clatterforge::agents::LocalAgentPolicy::inspect(
+                        executable,
+                        local_endpoint.clone(),
+                        model.clone(),
+                        None,
+                    )?)
+                }
                 _ => bail!(
-                    "specify exactly one backend: --cursor-node + --cursor-index-js, --codex-executable + --codex-home, or --agy-executable"
+                    "specify exactly one backend: --cursor-node + --cursor-index-js, --codex-executable + --codex-home, --agy-executable, or --local-executable"
                 ),
             };
             let preset = AgentPresets::open(&cli.state)?.create(
