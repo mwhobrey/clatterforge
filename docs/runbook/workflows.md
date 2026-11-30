@@ -30,6 +30,8 @@ clatterforge workflow-create --profile project-workflow `
   --acceptance "The protected acceptance suite passes"
 ```
 
+To run a worker on a local model instead of a vendor CLI, create its preset with `--local-executable <path to the clatterforge binary> --local-endpoint http://127.0.0.1:11434 --model <ollama model>`. The built-in local worker needs no account. It answers with whole-file replacements inside its approved scope, receives the other scopes' files and any frozen tests as read-only context, and may answer with a deferral.
+
 The example configuration illustrates an Ollama `gemma4:26b` digest recorded in that file on loopback 11434. Inspect the actual runtime/model before provisioning a profile. Profiles snapshot configuration, repository identity and worker presets. Each new objective captures the current committed base; an existing approved workflow cannot drift to a newer commit. Create a new profile after a repository-identity, worker, verifier executable or model change. Existing local inference admission/reservation rules apply, independently of CLI execution.
 
 Prepare from the desktop's **New objective** disclosure or `POST /api/workflows` with `{profile, objective, acceptance}`. `GET /api/workflow-profiles` supplies authenticated profile summaries. Preparation starts no model or CLI. Inspect the workflow's assignment digest and budgets, then use ordinary task approve/run controls. A running workflow decides and dispatches subsequent steps without the caller choosing each worker.
@@ -57,6 +59,18 @@ Rejecting a workflow result can carry line-anchored comments (`board-review --co
 After acceptance, [source integration](integration.md) is a separate operator action. Prepare and inspect its destination/file plan, then explicitly apply the accepted candidate as unstaged source changes. It retains original bytes for rollback and recovery. Source integration is not part of the planner's tool authority or the workflow's submit/resume grant.
 
 No new dependency is required. Build with `cargo build --locked`; tests use disposable Git repositories, a fixture local-model endpoint and fake CLI processes. Real model/CLI acceptance must be recorded separately.
+
+## Test contract first
+
+Put a `testgen` specialist (see [agentlets](agentlets.md)) in the profile, scoped to the test files only, next to the workers that implement. With the built-in router it runs first, whatever the catalog order, and the host decides whether its result is a usable contract:
+
+1. The stage must change files, its report must say `completed`, and the independent verifier must **fail**. Tests that pass against the unimplemented baseline prove nothing (for example tests that define their own fake implementation), so a passing verifier marks the stage as vacuous and it is treated as a failed stage, not accepted.
+2. Once accepted, the testgen worker's file list is added to the protected verification files of every later stage. Before a later stage is accepted, the host compares those files with the testgen checkpoint tree, and a changed or missing file stops the stage. The workflow cannot finish directly after the testgen stage.
+3. Profile creation refuses a profile in which an implementing worker's editable files overlap the testgen worker's, so the two scopes stay disjoint.
+
+The host derives these results from its own measurements (what changed, what the verifier returned), never from worker output, so a worker cannot declare its own tests frozen.
+
+What this does not do: any verifier failure counts, so a test file with a syntax error can be frozen, after which no implementation can pass and the workflow ends at its step limit or escalates. There is one freeze per workflow. Changing the contract means a new workflow and a new approval, and nothing re-checks earlier work against the new one.
 
 ## Planning in a desktop chat app
 
