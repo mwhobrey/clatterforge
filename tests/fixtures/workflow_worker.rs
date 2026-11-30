@@ -102,6 +102,12 @@ fn main() {
     // files it contains (membership, not an exact-string match, so extra scoped files are fine).
     let scope: Vec<String> = prompt.split("\"allowed_files\":[").nth(1).and_then(|rest| rest.split(']').next()).map(|list| list.split(',').map(|s| s.trim().trim_matches('"').to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
     let in_scope = |file: &str| scope.iter().any(|f| f == file);
+    // A prerequisite file that does not exist yet is unready, not an error.
+    let a_ready = || match fs::read_to_string(workspace.join("a.txt")) {
+        Ok(text) => text.starts_with("fixed-a"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => panic!("cannot read a.txt: {e}"),
+    };
     let allowed_a = !agentlet || in_scope("a.txt");
     let allowed_b = !agentlet || in_scope("b.txt");
     let allowed_testgen = !agentlet || in_scope("test_contract.txt");
@@ -110,7 +116,7 @@ fn main() {
     if prompt.starts_with("WORK_A_LARGE") {fs::write(workspace.join("a.txt"),format!("fixed-a{}", "candidate-body-marker".repeat(8000))).unwrap();}
     if prompt.starts_with("WORK_A_EOL") {fs::write(workspace.join("a.txt"),"fixed-a\r\n").unwrap();}
     if (objective.starts_with("WORK_B") || objective.contains("WORK_B")) && !objective.contains("WORK_BOTH") && allowed_b {
-        if !objective.contains("DEFER_IF_A_UNREADY") || fs::read_to_string(workspace.join("a.txt")).unwrap().starts_with("fixed-a") {
+        if !objective.contains("DEFER_IF_A_UNREADY") || a_ready() {
             assert!(fs::read_to_string(workspace.join("a.txt")).unwrap().starts_with("fixed-a"),"missing candidate handoff");
             fs::write(workspace.join("b.txt"),"fixed-b").unwrap();
             if prompt.contains("EDIT_INHERITED") {fs::write(workspace.join("a.txt"),"tampered").unwrap();}
@@ -131,7 +137,7 @@ fn main() {
             assert!(prompt.contains("agentlet_result"),"structured prior result not handed off");
         }
         let mut report=if objective.contains("BAD_REPORT") {"{\"schema_version\":1,\"outcome\":\"completed\",\"summary\":\"fake\",\"findings\":[],\"execute\":\"unapproved\"}".to_string()}
-        else if objective.contains("DEFER_ON_A") || (objective.contains("DEFER_IF_A_UNREADY") && allowed_b && !fs::read_to_string(workspace.join("a.txt")).unwrap().starts_with("fixed-a")) {"{\"schema_version\":1,\"outcome\":\"deferred\",\"summary\":\"Waiting on a.txt prerequisite interface\",\"findings\":[],\"next_objective\":\"WORK_A implement prerequisite interface\",\"blocked_on_paths\":[\"a.txt\"]}".to_string()}
+        else if objective.contains("DEFER_ON_A") || (objective.contains("DEFER_IF_A_UNREADY") && allowed_b && !a_ready()) {"{\"schema_version\":1,\"outcome\":\"deferred\",\"summary\":\"Waiting on a.txt prerequisite interface\",\"findings\":[],\"next_objective\":\"WORK_A implement prerequisite interface\",\"blocked_on_paths\":[\"a.txt\"]}".to_string()}
         else if objective.contains("BLOCKED") {"{\"schema_version\":1,\"outcome\":\"blocked\",\"summary\":\"Needs operator attention\",\"findings\":[{\"severity\":\"error\",\"message\":\"Do not finish without a clean review\"}],\"next_objective\":\"Investigate the reported problem\"}".to_string()}
         else {"{\"schema_version\":1,\"outcome\":\"completed\",\"summary\":\"Specialist inspected its scope\",\"findings\":[],\"next_objective\":null}".to_string()};
         if let Some(context) = prompt.split("\"review_context\":{").nth(1) {

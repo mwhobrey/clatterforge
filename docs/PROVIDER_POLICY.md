@@ -43,7 +43,7 @@ Sources: [Antigravity terms](https://antigravity.google/terms), [headless mode](
 
 ## Claude Code
 
-Not supported, deliberately. Anthropic's documentation says subscription (OAuth) sign-in is intended for ordinary use of Claude Code and Anthropic's own apps, and tells developers building products or services on Claude to use API-key authentication. Anthropic's consumer terms are also reported to restrict automated access except through an API key; that wording was read through a secondary source, so treat it with less confidence. The Claude CLI has a strict API-key mode, so a permitted route exists, but building it means handling a new credential and a metered cost. That work is tracked in [#67](../../../issues/67), together with API-key modes for the other providers. Source: [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance).
+Not supported, deliberately. Anthropic's documentation lets an end user sign in to the unmodified Claude Code binary with their own subscription, within its product conditions, and tells developers building products or services on Claude to use API-key authentication. Clatterforge would be a tool that drives that binary on a user's behalf, which is the case the documentation steers toward an API key, and that is why we do not support it. Anthropic's consumer terms are also reported to restrict automated access except through an API key; that wording was read through a secondary source, so treat it with less confidence. The Claude CLI has a strict API-key mode, so a permitted route exists, but building it means handling a new credential and a metered cost. That work is tracked in [#67](../../../issues/67), together with API-key modes for the other providers. Source: [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance).
 
 ## Recommendations
 
@@ -57,4 +57,4 @@ Not supported, deliberately. Anthropic's documentation says subscription (OAuth)
 | Date | Reviewed | Result |
 |---|---|---|
 | November 30, 2026 | Antigravity terms, headless, install and plans pages | AGY kept as is with the notice above; monitored |
-| October 2026 | Cursor, Codex and Claude documentation | Cursor and Codex permitted; Claude subscription sign-in not for products, API-key route not built |
+| October 2026 | Cursor, Codex and Claude documentation | Cursor and Codex permitted; Claude subscription sign-in is for the end user's own use of the unmodified binary, API keys for products; not supported until the API-key route exists |

@@ -291,18 +291,41 @@ impl Profile {
                 }
             }
         }
-        ensure!(
-            self.workers
-                .iter()
-                .filter(|w| w
-                    .preset
+        let gate_count = self
+            .workers
+            .iter()
+            .filter(|w| {
+                w.preset
                     .agentlet
                     .as_ref()
-                    .is_some_and(|a| a.completion_gate))
-                .count()
-                <= self.max_steps,
+                    .is_some_and(|a| a.completion_gate)
+            })
+            .count();
+        ensure!(
+            gate_count <= self.max_steps,
             "workflow step budget cannot satisfy required agentlet reviews"
         );
+        let testgen_count = self.workers.iter().filter(|w| is_testgen_worker(w)).count();
+        if testgen_count > 0 {
+            ensure!(
+                testgen_count == 1,
+                "RHA epoch boundary allows exactly one testgen worker so one contract is frozen"
+            );
+            ensure!(
+                self.workers.iter().any(|w| {
+                    !is_testgen_worker(w)
+                        && w.preset
+                            .agentlet
+                            .as_ref()
+                            .is_none_or(|a| a.capability != crate::agentlet::Capability::Review)
+                }),
+                "a testgen worker needs at least one codegen worker to satisfy its contract"
+            );
+            ensure!(
+                self.max_steps >= 2 + gate_count,
+                "workflow step budget cannot fit the testgen stage, a codegen stage and the required reviews"
+            );
+        }
         Ok(())
     }
 }
@@ -587,20 +610,31 @@ fn step_deferred_prerequisite_objective(step: &Step) -> Option<String> {
 /// workflow escalates to the operator instead.
 const DEFERRAL_REPEAT_LIMIT: usize = 2;
 
-/// How many steps of `worker` deferred on exactly `blocked_paths` (order does not matter).
+/// How many steps of `worker` deferred on exactly the same set of `blocked_paths` (order and
+/// duplicates do not matter).
 fn repeated_deferral_count(steps: &[Step], worker: &str, blocked_paths: &[String]) -> usize {
-    let mut wanted: Vec<&str> = blocked_paths.iter().map(String::as_str).collect();
-    wanted.sort_unstable();
+    let wanted: BTreeSet<&str> = blocked_paths.iter().map(String::as_str).collect();
     steps
         .iter()
         .filter(|step| step.worker == worker && is_deferred_step(step))
         .filter(|step| {
             let paths = step_deferred_blocked_paths(step);
-            let mut have: Vec<&str> = paths.iter().map(String::as_str).collect();
-            have.sort_unstable();
+            let have: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
             have == wanted
         })
         .count()
+}
+
+/// A stage that finished its work: the process succeeded, it did not defer or hit a quota, and a
+/// specialist report, when present, says `completed` (not `needs_work` or `blocked`).
+fn is_completed_stage(step: &Step) -> bool {
+    !is_quota_exhausted_step(step)
+        && !is_deferred_step(step)
+        && step.result.as_ref().is_some_and(|r| {
+            r["execution_outcome"] == "succeeded"
+                && (r["agentlet_result"].is_null()
+                    || r["agentlet_result"]["outcome"] == "completed")
+        })
 }
 
 /// Finds an approved implementer worker in `profile` whose `allowed_files` covers at least one of
@@ -610,6 +644,14 @@ fn find_prerequisite_worker_for_deferral<'a>(
     current_scope: &[String],
     blocked_paths: &[String],
 ) -> Option<&'a Worker> {
+    // A blocked path must lie outside the deferring worker's own scope; otherwise the deferral
+    // breaks the report contract and must not be routed to a worker that shares that path.
+    if blocked_paths
+        .iter()
+        .any(|p| current_scope.iter().any(|c| c == p))
+    {
+        return None;
+    }
     let implementers: Vec<&'a Worker> = profile
         .workers
         .iter()
@@ -640,13 +682,14 @@ fn find_prerequisite_worker_for_deferral<'a>(
         })
 }
 
-/// Returns the oldest unresolved deferred step (and its worker's file scope) whose prerequisite
-/// scope has been executed and not deferred since the deferral occurred, or whose prerequisite
-/// has not yet been satisfied.
+/// Returns every unresolved deferred step with its worker, its blocked paths and the blocked
+/// paths no later completed stage of another scope has covered yet. An obligation is ready to
+/// wake when nothing remains uncovered. Only a completed stage resolves or satisfies anything:
+/// a stage that exits cleanly but reports `needs_work` does not.
 fn pending_deferred_obligations<'a>(
     profile: &'a Profile,
     steps: &'a [Step],
-) -> Vec<(&'a Step, &'a Worker, Vec<String>, bool)> {
+) -> Vec<(&'a Step, &'a Worker, Vec<String>, Vec<String>)> {
     let worker_for = |name: &str| -> Option<&'a Worker> {
         profile.workers.iter().find(|w| w.preset.name == name)
     };
@@ -659,38 +702,78 @@ fn pending_deferred_obligations<'a>(
             continue;
         };
         let deferred_scope = &deferred_worker.preset.allowed_files;
-        // Check if this deferred scope was subsequently revisited and completed (non-deferred, non-quota-exhausted)
         let resolved_later = steps[idx + 1..].iter().any(|later| {
-            !is_quota_exhausted_step(later)
-                && !is_deferred_step(later)
+            is_completed_stage(later)
                 && worker_for(&later.worker)
                     .is_some_and(|lw| &lw.preset.allowed_files == deferred_scope)
-                && later
-                    .result
-                    .as_ref()
-                    .is_some_and(|r| r["execution_outcome"] == "succeeded")
         });
         if resolved_later {
             continue;
         }
         let blocked_paths = step_deferred_blocked_paths(step);
-        let prereq_satisfied = steps[idx + 1..].iter().any(|later| {
-            !is_quota_exhausted_step(later)
-                && !is_deferred_step(later)
-                && later
-                    .result
-                    .as_ref()
-                    .is_some_and(|r| r["execution_outcome"] == "succeeded")
-                && worker_for(&later.worker).is_some_and(|lw| {
-                    &lw.preset.allowed_files != deferred_scope
-                        && blocked_paths
-                            .iter()
-                            .any(|p| lw.preset.allowed_files.iter().any(|a| a == p))
+        let uncovered: Vec<String> = blocked_paths
+            .iter()
+            .filter(|path| {
+                !steps[idx + 1..].iter().any(|later| {
+                    is_completed_stage(later)
+                        && worker_for(&later.worker).is_some_and(|lw| {
+                            &lw.preset.allowed_files != deferred_scope
+                                && lw.preset.allowed_files.iter().any(|a| a == *path)
+                        })
                 })
-        });
-        pending.push((step, deferred_worker, blocked_paths, prereq_satisfied));
+            })
+            .cloned()
+            .collect();
+        pending.push((step, deferred_worker, blocked_paths, uncovered));
     }
     pending
+}
+
+/// Host-side checks on any planner's decision (built-in or inference): the repeat-deferral limit
+/// and the test-contract epoch order. A violation becomes an escalation to the operator.
+fn epoch_guard_violation(profile: &Profile, steps: &[Step], decision: &Decision) -> Option<String> {
+    let has_testgen = profile.workers.iter().any(is_testgen_worker);
+    let frozen = frozen_testgen_contract(profile, steps).is_some();
+    match decision {
+        Decision::Dispatch { worker, .. } => {
+            if let Some(last) = steps.last()
+                && is_deferred_step(last)
+            {
+                let blocked = step_deferred_blocked_paths(last);
+                let repeats = repeated_deferral_count(steps, &last.worker, &blocked);
+                if repeats >= DEFERRAL_REPEAT_LIMIT {
+                    return Some(format!(
+                        "Specialist '{}' has deferred {} times on the same prerequisite paths {:?}; an operator must decide before another stage is dispatched.",
+                        last.worker, repeats, blocked
+                    ));
+                }
+            }
+            let target = profile.workers.iter().find(|w| &w.preset.name == worker)?;
+            let is_review = target
+                .preset
+                .agentlet
+                .as_ref()
+                .is_some_and(|a| a.capability == crate::agentlet::Capability::Review);
+            if has_testgen && !is_review {
+                if !is_testgen_worker(target) && !frozen {
+                    return Some(format!(
+                        "worker '{worker}' would implement code before the test contract is frozen; the testgen stage must establish a failing contract first"
+                    ));
+                }
+                if is_testgen_worker(target) && frozen {
+                    return Some(format!(
+                        "testgen worker '{worker}' cannot run again after its contract is frozen"
+                    ));
+                }
+            }
+            None
+        }
+        Decision::Finish { .. } if has_testgen && !frozen => Some(
+            "cannot finish without an established, frozen test contract from the testgen stage"
+                .into(),
+        ),
+        _ => None,
+    }
 }
 
 fn is_testgen_worker(worker: &Worker) -> bool {
@@ -720,6 +803,7 @@ fn is_testgen_contract_established(profile: &Profile, step: &Step) -> bool {
         && step.result.as_ref().is_some_and(|r| {
             r["testgen_epoch_frozen"] == true
                 || (r["testgen_vacuous_pass"] != true
+                    && r["testgen_contract_incomplete"] != true
                     && r["execution_outcome"] == "succeeded"
                     && r["verification_outcome"] == "failed"
                     && (r["agentlet_result"].is_null()
@@ -1559,8 +1643,10 @@ pub fn recommend_route_with_scoreboard(
         s.result
             .as_ref()
             .is_some_and(|r| r["execution_outcome"] == "succeeded")
-    }) && let Some((deferred_step, deferred_worker, blocked_paths, true)) =
-        unresolved_deferrals.iter().find(|(_, _, _, ready)| *ready)
+    }) && let Some((deferred_step, deferred_worker, blocked_paths, _)) =
+        unresolved_deferrals
+            .iter()
+            .find(|(_, _, _, uncovered)| uncovered.is_empty())
         && let Ok((chosen, model, complexity, score)) = resolve_dispatch_target_with_context(
             profile,
             &deferred_worker.preset.name,
@@ -2165,10 +2251,40 @@ pub fn plan_next_decision_with_scoreboard(
 
     // 1. Initial step (or freshly resumed workflow with no steps in the new resume window yet):
     if active_steps.is_empty() {
-        let target_scope = distinct_scopes
+        // Retained history still counts on a non-rewind retry: finish the oldest unresolved
+        // deferral first, and never run a Testgen scope again once its contract is frozen.
+        let contract_frozen = frozen_testgen_contract(profile, &w.steps).is_some();
+        let testgen_scopes: Vec<&Vec<String>> = implementers
             .iter()
-            .find(|scope| !visited_scopes.contains(scope))
-            .cloned()
+            .filter(|worker| is_testgen_worker(worker))
+            .map(|worker| &worker.preset.allowed_files)
+            .collect();
+        let dispatchable =
+            |scope: &&Vec<String>| !(contract_frozen && testgen_scopes.contains(scope));
+        let obligation_scope = pending_deferred_obligations(profile, &w.steps)
+            .into_iter()
+            .next()
+            .and_then(|(_, deferred_worker, _, uncovered)| {
+                if uncovered.is_empty() {
+                    Some(deferred_worker.preset.allowed_files.clone())
+                } else {
+                    find_prerequisite_worker_for_deferral(
+                        profile,
+                        &deferred_worker.preset.allowed_files,
+                        &uncovered,
+                    )
+                    .map(|prereq| prereq.preset.allowed_files.clone())
+                }
+            });
+        let target_scope = obligation_scope
+            .or_else(|| {
+                distinct_scopes
+                    .iter()
+                    .filter(dispatchable)
+                    .find(|scope| !visited_scopes.contains(scope))
+                    .cloned()
+            })
+            .or_else(|| distinct_scopes.iter().find(dispatchable).cloned())
             .or_else(|| distinct_scopes.first().cloned())
             .unwrap_or_default();
         let scope_worker = implementers
@@ -2295,8 +2411,35 @@ pub fn plan_next_decision_with_scoreboard(
     //   route immediately to an approved implementer covering those prerequisite paths.
     // - Otherwise, if an earlier deferred obligation's prerequisite scope was just satisfied,
     //   wake up that deferred scope next.
-    let unresolved_deferrals = pending_deferred_obligations(profile, active_steps);
-    if is_deferred_step(last) {
+    let unresolved_deferrals = pending_deferred_obligations(profile, &w.steps);
+    // A deferral whose prerequisites span several scopes keeps routing to the remaining scopes
+    // before the deferred worker wakes: (deferring step, blocked paths still to cover).
+    let partial_route = if is_deferred_step(last) {
+        None
+    } else if last_exec_ok && last_agentlet_outcome != Some("blocked") {
+        unresolved_deferrals
+            .iter()
+            .find(|(_, _, blocked, uncovered)| {
+                !uncovered.is_empty() && uncovered.len() < blocked.len()
+            })
+            .map(|(step, _, _, uncovered)| (*step, uncovered.clone()))
+    } else {
+        None
+    };
+    if is_deferred_step(last) || partial_route.is_some() {
+        let (last, uncovered_override): (&Step, Option<Vec<String>>) = match &partial_route {
+            Some((step, uncovered)) => (*step, Some(uncovered.clone())),
+            None => (last, None),
+        };
+        if is_testgen_step(profile, last) {
+            return Decision::Escalate {
+                reason: format!(
+                    "Testgen specialist '{}' deferred on {:?}; the test contract must be written before any codegen stage, so an operator must decide.",
+                    last.worker,
+                    step_deferred_blocked_paths(last)
+                ),
+            };
+        }
         if w.steps.len() >= effective_max_steps {
             return Decision::Escalate {
                 reason: format!(
@@ -2313,8 +2456,9 @@ pub fn plan_next_decision_with_scoreboard(
             .find(|worker| worker.preset.name == last.worker)
             .map(|worker| worker.preset.allowed_files.as_slice())
             .unwrap_or(&[]);
-        let blocked_paths = step_deferred_blocked_paths(last);
-        let repeats = repeated_deferral_count(active_steps, &last.worker, &blocked_paths);
+        let all_blocked = step_deferred_blocked_paths(last);
+        let repeats = repeated_deferral_count(&w.steps, &last.worker, &all_blocked);
+        let blocked_paths = uncovered_override.unwrap_or(all_blocked);
         if repeats >= DEFERRAL_REPEAT_LIMIT {
             return Decision::Escalate {
                 reason: format!(
@@ -2387,8 +2531,9 @@ pub fn plan_next_decision_with_scoreboard(
         }
     } else if last_exec_ok
         && last_agentlet_outcome != Some("blocked")
-        && let Some((deferred_step, deferred_worker, blocked_paths, true)) =
-            unresolved_deferrals.iter().find(|(_, _, _, ready)| *ready)
+        && let Some((deferred_step, deferred_worker, blocked_paths, _)) = unresolved_deferrals
+            .iter()
+            .find(|(_, _, _, uncovered)| uncovered.is_empty())
     {
         if w.steps.len() >= effective_max_steps {
             return Decision::Escalate {
@@ -3985,6 +4130,13 @@ impl Workflows {
                     }
                 }
             };
+            let decision = {
+                let w = self.check_running(id)?;
+                match epoch_guard_violation(&w.assignment.profile, &w.steps, &decision) {
+                    Some(reason) => Decision::Escalate { reason },
+                    None => decision,
+                }
+            };
             match decision {
                 Decision::Inspect {
                     query,
@@ -4386,13 +4538,25 @@ impl Workflows {
                         .agentlet_result
                         .as_ref()
                         .is_none_or(|r| r.outcome == crate::agentlet::Outcome::Completed);
+                    // Every approved test file must exist before the contract freezes; a missing one
+                    // would be unprotected for codegen and unreadable at the freeze checkpoint.
+                    let testgen_files_present = preset
+                        .allowed_files
+                        .iter()
+                        .all(|f| task.assignment.workspace.join(f).is_file());
                     let testgen_epoch_frozen = is_testgen
                         && !no_stage_edits
                         && verif_outcome == "failed"
-                        && agentlet_completed;
+                        && agentlet_completed
+                        && testgen_files_present;
                     let testgen_vacuous_pass =
                         is_testgen && (no_stage_edits || verif_outcome == "succeeded");
-                    let result = json!({"status":d.status,"execution_outcome":task.execution.as_ref().map(|r|&r.outcome),"verification_outcome":task.verification.as_ref().map(|r|&r.outcome),"verification_exit_code":task.verification.as_ref().and_then(|r|r.exit_code),"verification_stdout":bounded_artifact(&task.verification.as_ref().unwrap().stdout.artifact,2048)?,"verification_stderr":bounded_artifact(&task.verification.as_ref().unwrap().stderr.artifact,2048)?,"agent_summary":if let Some(report)=&task.agentlet_result {report.summary.clone()} else {bounded_artifact(&task.execution.as_ref().unwrap().stdout.artifact,4096)?},"agentlet_result":task.agentlet_result,"review_context":task.review_context,"patch":task.patch,"checkpoint":checkpoint,"backend":task.assignment.backend.target(),"model":task.assignment.spec.model,"tier":selected_tier.as_str(),"complexity":complexity.as_str(),"effort":effort.as_str(),"testgen_epoch_frozen":testgen_epoch_frozen,"testgen_vacuous_pass":testgen_vacuous_pass});
+                    let testgen_contract_incomplete = is_testgen
+                        && !testgen_vacuous_pass
+                        && verif_outcome == "failed"
+                        && agentlet_completed
+                        && !testgen_files_present;
+                    let result = json!({"status":d.status,"execution_outcome":task.execution.as_ref().map(|r|&r.outcome),"verification_outcome":task.verification.as_ref().map(|r|&r.outcome),"verification_exit_code":task.verification.as_ref().and_then(|r|r.exit_code),"verification_stdout":bounded_artifact(&task.verification.as_ref().unwrap().stdout.artifact,2048)?,"verification_stderr":bounded_artifact(&task.verification.as_ref().unwrap().stderr.artifact,2048)?,"agent_summary":if let Some(report)=&task.agentlet_result {report.summary.clone()} else {bounded_artifact(&task.execution.as_ref().unwrap().stdout.artifact,4096)?},"agentlet_result":task.agentlet_result,"review_context":task.review_context,"patch":task.patch,"checkpoint":checkpoint,"backend":task.assignment.backend.target(),"model":task.assignment.spec.model,"tier":selected_tier.as_str(),"complexity":complexity.as_str(),"effort":effort.as_str(),"testgen_epoch_frozen":testgen_epoch_frozen,"testgen_vacuous_pass":testgen_vacuous_pass,"testgen_contract_incomplete":testgen_contract_incomplete});
                     let evidence = agents.evidence_digest(&task)?;
                     let updated = self.update(id, "worker_evidence_recorded", |w| {
                         let s = w.steps.last_mut().unwrap();
@@ -6556,6 +6720,85 @@ mod tests {
         }
     }
 
+    fn needs_work_step(worker: &str, task: &str) -> Step {
+        let mut step = completed_step(worker, task);
+        step.result.as_mut().unwrap()["agentlet_result"]["outcome"] = json!("needs_work");
+        step
+    }
+
+    #[test]
+    fn a_resumed_worker_that_reports_needs_work_does_not_clear_its_obligation() {
+        let (_dir, mut wf) = deferral_workflow();
+        wf.steps
+            .push(deferral_step("consumer-worker", "t1", &["src/parser.rs"]));
+        wf.steps.push(completed_step("parser-worker", "t2"));
+        wf.steps.push(needs_work_step("consumer-worker", "t3"));
+        let pending = pending_deferred_obligations(&wf.assignment.profile, &wf.steps);
+        assert_eq!(pending.len(), 1, "needs_work must not resolve the deferral");
+        assert!(
+            pending[0].3.is_empty(),
+            "the prerequisite itself was covered"
+        );
+        wf.steps.push(completed_step("consumer-worker", "t4"));
+        assert!(pending_deferred_obligations(&wf.assignment.profile, &wf.steps).is_empty());
+    }
+
+    #[test]
+    fn an_obligation_stays_uncovered_until_every_blocked_path_has_a_completed_stage() {
+        let (_dir, mut wf) = deferral_workflow();
+        wf.steps.push(deferral_step(
+            "consumer-worker",
+            "t1",
+            &["src/parser.rs", "src/other.rs"],
+        ));
+        wf.steps.push(completed_step("parser-worker", "t2"));
+        let pending = pending_deferred_obligations(&wf.assignment.profile, &wf.steps);
+        assert_eq!(pending[0].3, vec!["src/other.rs".to_string()]);
+        // A prerequisite stage that only reports needs_work covers nothing.
+        let (_dir2, mut wf2) = deferral_workflow();
+        wf2.steps
+            .push(deferral_step("consumer-worker", "t1", &["src/parser.rs"]));
+        wf2.steps.push(needs_work_step("parser-worker", "t2"));
+        let pending = pending_deferred_obligations(&wf2.assignment.profile, &wf2.steps);
+        assert_eq!(pending[0].3, vec!["src/parser.rs".to_string()]);
+    }
+
+    #[test]
+    fn a_deferral_on_the_workers_own_path_is_not_routed_to_a_worker_sharing_it() {
+        let (_dir, wf) = deferral_workflow();
+        let profile = &wf.assignment.profile;
+        let own = vec!["src/consumer.rs".to_string()];
+        assert!(
+            find_prerequisite_worker_for_deferral(profile, &own, &own).is_none(),
+            "a blocked path inside the deferring scope breaks the report contract"
+        );
+    }
+
+    #[test]
+    fn the_host_guard_escalates_a_repeat_deferral_even_for_another_planner() {
+        let (_dir, mut wf) = deferral_workflow();
+        wf.steps
+            .push(deferral_step("consumer-worker", "t1", &["src/parser.rs"]));
+        wf.steps.push(completed_step("parser-worker", "t2"));
+        wf.steps.push(deferral_step(
+            "consumer-worker",
+            "t3",
+            &["src/parser.rs", "src/parser.rs"],
+        ));
+        let dispatch = Decision::Dispatch {
+            worker: "parser-worker".into(),
+            model: None,
+            objective: "again".into(),
+            acceptance: "ok".into(),
+            rationale: "inference planner chose this".into(),
+        };
+        let reason = epoch_guard_violation(&wf.assignment.profile, &wf.steps, &dispatch)
+            .expect("a repeat deferral must stop every planner");
+        assert!(reason.contains("deferred 2 times"), "{reason}");
+        let fresh = &wf.steps[..2];
+        assert!(epoch_guard_violation(&wf.assignment.profile, fresh, &dispatch).is_none());
+    }
+
     #[test]
     fn repeated_deferral_count_ignores_order_workers_and_other_outcomes() {
         let steps = vec![
@@ -6603,6 +6846,7 @@ mod tests {
             ],
         )
         .unwrap();
+        let repo = crate::repository::canonical(&repo).unwrap();
         let repo_snap = Repository::inspect(&repo).unwrap();
         let exe = std::env::current_exe().unwrap();
 

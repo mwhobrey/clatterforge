@@ -592,8 +592,9 @@ enum Commands {
         /// Pin the built-in local-model worker (this clatterforge binary) against an Ollama endpoint.
         #[arg(long)]
         local_executable: Option<PathBuf>,
-        #[arg(long, default_value = "http://127.0.0.1:11434")]
-        local_endpoint: String,
+        /// Ollama endpoint for --local-executable (default http://127.0.0.1:11434).
+        #[arg(long)]
+        local_endpoint: Option<String>,
         /// Comma-separated, relative to the repository - the agent may only edit these.
         #[arg(long, value_delimiter = ',')]
         allowed_files: Vec<String>,
@@ -2193,6 +2194,10 @@ fn agent_preset_command(cli: &Cli) -> Result<bool> {
             by,
             json,
         } => {
+            ensure!(
+                local_endpoint.is_none() || local_executable.is_some(),
+                "--local-endpoint requires --local-executable"
+            );
             let backend = match (
                 cursor_node,
                 cursor_index_js,
@@ -2222,7 +2227,9 @@ fn agent_preset_command(cli: &Cli) -> Result<bool> {
                 (None, None, None, None, None, Some(executable)) => {
                     AgentBackend::Local(clatterforge::agents::LocalAgentPolicy::inspect(
                         executable,
-                        local_endpoint.clone(),
+                        local_endpoint
+                            .clone()
+                            .unwrap_or_else(|| "http://127.0.0.1:11434".into()),
                         model.clone(),
                         None,
                     )?)
