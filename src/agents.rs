@@ -841,6 +841,57 @@ impl LocalAgentPolicy {
 const LOCAL_CONTEXT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const LOCAL_CONTEXT_MANIFEST_MAX_BYTES: usize = 512 * 1024;
 
+/// Content digests of `files` under `workspace`; `None` marks a file that is absent or unreadable.
+fn editable_file_digests(
+    workspace: &Path,
+    files: &[String],
+) -> std::collections::BTreeMap<String, Option<String>> {
+    files
+        .iter()
+        .map(|file| {
+            let digest = fs::read(workspace.join(file))
+                .ok()
+                .map(|bytes| crate::digest(&bytes));
+            (file.clone(), digest)
+        })
+        .collect()
+}
+
+/// Removes a host-written temporary file when dropped, so an early return, spawn failure or
+/// cancellation cannot leave it behind.
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// True when the local worker's final answer says `outcome: "deferred"`, even if the rest of the
+/// report is malformed. Without an agentlet binding there is nowhere to record the obligation,
+/// and a malformed deferral must not be mistaken for a finished edit.
+fn local_worker_declared_deferral(receipt: &ProcessReceipt) -> bool {
+    let log = &receipt.stdout;
+    if log.artifact.bytes > 4 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(bytes) = fs::read(&log.artifact.path) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["type"] == "result")
+        .filter_map(|event| {
+            event["result"]
+                .as_str()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        })
+        .any(|answer| answer["outcome"] == "deferred")
+}
+
 /// Runs the built-in local-model coding worker (`clatterforge __local-agent-worker ...`).
 pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
     let flag = |name: &str| -> Option<String> {
@@ -880,8 +931,15 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
         {
             // The host passes the read-only context list as one bounded JSON manifest so the
             // command line cannot overflow; the worker consumes and removes it.
-            let raw =
-                fs::read(val).with_context(|| format!("cannot read context manifest {val}"))?;
+            let mut raw = Vec::new();
+            {
+                use std::io::Read as _;
+                fs::File::open(val)
+                    .with_context(|| format!("cannot read context manifest {val}"))?
+                    .take(LOCAL_CONTEXT_MANIFEST_MAX_BYTES as u64 + 1)
+                    .read_to_end(&mut raw)
+                    .with_context(|| format!("cannot read context manifest {val}"))?;
+            }
             let _ = fs::remove_file(val);
             ensure!(
                 raw.len() <= LOCAL_CONTEXT_MANIFEST_MAX_BYTES,
@@ -922,46 +980,75 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
     }
 
     let mut context_budget = LOCAL_CONTEXT_MAX_BYTES;
-    let mut read_bounded = |rel: &str, required: bool| -> Result<Option<String>> {
+    // Reads at most the remaining budget plus one byte, so a file that grew after any metadata
+    // check cannot be loaded whole, and charges the bytes actually kept. `Err` only for an
+    // editable file that cannot fit; a read-only file that cannot be shown is reported as
+    // omitted so the model still knows the path exists and can defer on it.
+    enum ContextRead {
+        Text(String),
+        Missing,
+        Omitted(&'static str),
+    }
+    let mut read_bounded = |rel: &str, required: bool| -> Result<Option<ContextRead>> {
+        use std::io::Read as _;
         let Ok(full) = safe_file(&workspace, rel) else {
             return Ok(None);
         };
         if !full.is_file() {
-            return Ok(None);
+            return Ok(Some(ContextRead::Missing));
         }
-        let len = fs::metadata(&full)?.len() as usize;
-        if len > context_budget {
+        let Ok(file) = fs::File::open(&full) else {
+            return Ok(Some(ContextRead::Omitted("unreadable")));
+        };
+        let mut buf = Vec::new();
+        if file
+            .take(context_budget as u64 + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return Ok(Some(ContextRead::Omitted("unreadable")));
+        }
+        if buf.len() > context_budget {
             ensure!(
                 !required,
                 "context file {rel} does not fit the local worker's {LOCAL_CONTEXT_MAX_BYTES}-byte context budget; narrow the scope or protected files"
             );
-            return Ok(None);
+            return Ok(Some(ContextRead::Omitted(
+                "too large for the context budget",
+            )));
         }
-        let Ok(text) = fs::read_to_string(&full) else {
-            return Ok(None);
+        let Ok(text) = String::from_utf8(buf) else {
+            return Ok(Some(ContextRead::Omitted("not UTF-8 text")));
         };
-        context_budget -= len;
-        Ok(Some(text))
+        context_budget -= text.len();
+        Ok(Some(ContextRead::Text(text)))
     };
     let mut file_context = serde_json::Map::new();
     for rel in &allowed_files {
-        if let Some(text) = read_bounded(rel, true)? {
+        if let Some(ContextRead::Text(text)) = read_bounded(rel, true)? {
             file_context.insert(rel.clone(), serde_json::Value::String(text));
         }
     }
     let mut read_only_context = serde_json::Map::new();
     for rel in &context_files {
-        if !allowed_files.iter().any(|a| a == rel)
-            && let Some(text) = read_bounded(rel, true)?
-        {
-            read_only_context.insert(rel.clone(), serde_json::Value::String(text));
+        if allowed_files.iter().any(|a| a == rel) {
+            continue;
         }
+        let value = match read_bounded(rel, false)? {
+            Some(ContextRead::Text(text)) => text,
+            // An empty string marks a path that does not exist yet, such as a file a sibling
+            // worker is about to create; the model must still be able to defer on it.
+            Some(ContextRead::Missing) => String::new(),
+            Some(ContextRead::Omitted(why)) => format!("[omitted: {why}]"),
+            None => continue,
+        };
+        read_only_context.insert(rel.clone(), serde_json::Value::String(value));
     }
 
     let system_prompt = "You are a local coding worker inside Clatterforge. Return ONLY one JSON object with no markdown fences or extra commentary:\n\
         - To implement changes within your allowed_files: {\"outcome\":\"completed\",\"summary\":\"what you changed\",\"files\":[{\"path\":\"relative/path\",\"contents\":\"full new file contents\"}]}\n\
         - If you cannot implement your allowed_files because a prerequisite file in read_only_context has an outdated or unimplemented stub interface that must be updated first, defer by returning: {\"outcome\":\"deferred\",\"summary\":\"why you are deferring\",\"blocked_on_paths\":[\"relative/path/in/read_only_context\"],\"next_objective\":\"what the prerequisite file must implement\",\"files\":[]}\n\
-        Only edit files in the allowed_files list.";
+        In read_only_context an empty string means the file does not exist yet (a sibling worker may create it) and a value starting with \"[omitted:\" means its content was left out; you may still defer on either path. Only edit files in the allowed_files list.";
     let user_payload = serde_json::json!({
         "task_prompt": prompt,
         "allowed_files": allowed_files,
@@ -2675,6 +2762,7 @@ impl Agents {
             &effective_model,
             task.assignment.spec.effort,
         );
+        let mut _manifest_guard: Option<TempFileGuard> = None;
         if matches!(task.assignment.backend, AgentBackend::Local(_)) {
             for allowed in &task.assignment.spec.allowed_files {
                 command.args.push("--allowed-file".into());
@@ -2703,6 +2791,9 @@ impl Agents {
                     "protected and sibling context file list exceeds {LOCAL_CONTEXT_MANIFEST_MAX_BYTES} bytes"
                 );
                 fs::write(&manifest, bytes)?;
+                // The worker removes the manifest after reading it; this guard covers every
+                // path where it never gets that far (validation, spawn or cancellation).
+                _manifest_guard = Some(TempFileGuard(manifest.clone()));
                 command.args.push("--context-manifest".into());
                 command.args.push(manifest.to_string_lossy().into_owned());
             }
@@ -2848,8 +2939,7 @@ impl Agents {
         }
         if task.assignment.spec.agentlet.is_none()
             && matches!(task.assignment.backend, AgentBackend::Local(_))
-            && crate::agentlet::report_from_receipt(&task.assignment.backend, &receipt)
-                .is_ok_and(|r| r.outcome == crate::agentlet::Outcome::Deferred)
+            && local_worker_declared_deferral(&receipt)
         {
             // Without a specialist binding the host would drop the report and let the child
             // reach review with no recorded obligation, so an unbound deferral is a failure.
@@ -2978,6 +3068,20 @@ impl Agents {
             verif_idle_ms,
             limit_enforced,
         );
+        // A testgen contract is frozen from the files the verifier evaluated. Record their
+        // digests first so a verifier that rewrites them cannot get different bytes frozen.
+        let pre_verify_contract = task
+            .assignment
+            .spec
+            .agentlet
+            .as_ref()
+            .is_some_and(|a| a.capability == crate::agentlet::Capability::Testgen)
+            .then(|| {
+                editable_file_digests(
+                    &task.assignment.workspace,
+                    &task.assignment.spec.allowed_files,
+                )
+            });
         let verify_handle = OwnedProcess::spawn(
             &mut verify_command,
             65536,
@@ -3023,6 +3127,23 @@ impl Agents {
                 id,
                 AgentStatus::NeedsWork,
                 Some(format!("{error:#}; no automatic replay")),
+            );
+        }
+        if let Some(before) = &pre_verify_contract
+            && *before
+                != editable_file_digests(
+                    &task.assignment.workspace,
+                    &task.assignment.spec.allowed_files,
+                )
+        {
+            self.retain_partial_patch(id)?;
+            return self.finish(
+                id,
+                AgentStatus::NeedsWork,
+                Some(
+                    "the verifier changed the testgen contract files it was evaluating; no automatic replay"
+                        .into(),
+                ),
             );
         }
         let patch = self.patch(&task)?;
