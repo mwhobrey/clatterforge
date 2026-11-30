@@ -140,6 +140,15 @@ class PublicReleaseTests(unittest.TestCase):
         self.assertIn('Duplicate public path', result.stderr)
         self.assertFalse(self.output.exists())
 
+    def test_every_target_the_manifest_names_is_exported(self):
+        # A [[bench]] or [[test]] path outside the export allowlist breaks the public build.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('prepare_public_release', EXPORTER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        for name in ('src/lib.rs', 'tests/workflow.rs', 'benches/rha_live.rs', 'examples/demo.rs'):
+            self.assertEqual(module.public_path(name), name, name)
+
 
 if __name__ == '__main__':
     unittest.main()
