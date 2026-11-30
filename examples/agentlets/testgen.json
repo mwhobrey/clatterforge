@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "testgen",
+  "version": 1,
+  "purpose": "Author and freeze the executable test contract before codegen begins",
+  "instructions": "Read the objective, acceptance criteria, and required Error Grammars. Author executable tests within your approved test file scope that verify the required interfaces and edge cases. Import directly from the target project modules; never define inline mock or fallback implementations of the code under test inside test files. Report what test cases and error grammars you covered using the agentlet result contract.",
+  "capability": "testgen",
+  "completion_gate": false,
+  "error_grammars": [
+    "EG-1 (Anti-Self-Mocking): Import directly from target modules; never define inline mock/fallback implementations inside test files.",
+    "EG-2 (Boundary & Empty Inputs): Explicitly assert behavior on empty, whitespace-only, zero, and boundary inputs.",
+    "EG-3 (Malformed & Error Paths): Explicitly assert structured error returns or expected exceptions on malformed inputs."
+  ]
+}
