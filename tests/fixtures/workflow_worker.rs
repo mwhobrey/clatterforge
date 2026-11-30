@@ -74,7 +74,7 @@ fn main() {
     }
     let agentlet=prompt.contains("AGENTLET_CONTRACT_V1");
     if agentlet {assert!(env::var_os("CONDUCTOR_AGENTLET_CREDENTIAL_SENTINEL").is_none());}
-    let objective=if agentlet {prompt.split("\"objective\":\"").nth(1).unwrap().split('"').next().unwrap()} else {prompt.as_str()};
+    let objective=if agentlet {prompt.split("\"objective\":\"").nth(1).unwrap().split("\",\"acceptance\":").next().unwrap()} else {prompt.as_str()};
     if prompt.contains("HANG_WORKER") {loop {thread::sleep(Duration::from_millis(20));}}
     if objective.contains("STAGE_SCOPED_WORK") {
         if objective.contains("editable files: a.txt") {
@@ -98,24 +98,40 @@ fn main() {
             fs::write(workspace.join("b.txt"),"fixed-b").unwrap();
         }
     }
-    if objective.starts_with("WORK_A") {fs::write(workspace.join("a.txt"),"fixed-a").unwrap();}
-    if objective.starts_with("WORK_A_CHANGED") {fs::write(workspace.join("a.txt"),"fixed-a-modified").unwrap();}
+    // The approved scope is the first "allowed_files" array in the prompt; a worker may only write
+    // files it contains (membership, not an exact-string match, so extra scoped files are fine).
+    let scope: Vec<String> = prompt.split("\"allowed_files\":[").nth(1).and_then(|rest| rest.split(']').next()).map(|list| list.split(',').map(|s| s.trim().trim_matches('"').to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
+    let in_scope = |file: &str| scope.iter().any(|f| f == file);
+    let allowed_a = !agentlet || in_scope("a.txt");
+    let allowed_b = !agentlet || in_scope("b.txt");
+    let allowed_testgen = !agentlet || in_scope("test_contract.txt");
+    if (objective.starts_with("WORK_A") || objective.contains("WORK_A")) && allowed_a {fs::write(workspace.join("a.txt"),"fixed-a").unwrap();}
+    if (objective.starts_with("WORK_A_CHANGED") || objective.contains("WORK_A_CHANGED")) && allowed_a {fs::write(workspace.join("a.txt"),"fixed-a-modified").unwrap();}
     if prompt.starts_with("WORK_A_LARGE") {fs::write(workspace.join("a.txt"),format!("fixed-a{}", "candidate-body-marker".repeat(8000))).unwrap();}
     if prompt.starts_with("WORK_A_EOL") {fs::write(workspace.join("a.txt"),"fixed-a\r\n").unwrap();}
-    if objective.starts_with("WORK_B") {
-        assert!(fs::read_to_string(workspace.join("a.txt")).unwrap().starts_with("fixed-a"),"missing candidate handoff");
-        fs::write(workspace.join("b.txt"),"fixed-b").unwrap();
-        if prompt.contains("EDIT_INHERITED") {fs::write(workspace.join("a.txt"),"tampered").unwrap();}
-        if prompt.contains("EDIT_EOL") {fs::write(workspace.join("a.txt"),"fixed-a\n").unwrap();}
+    if (objective.starts_with("WORK_B") || objective.contains("WORK_B")) && !objective.contains("WORK_BOTH") && allowed_b {
+        if !objective.contains("DEFER_IF_A_UNREADY") || fs::read_to_string(workspace.join("a.txt")).unwrap().starts_with("fixed-a") {
+            assert!(fs::read_to_string(workspace.join("a.txt")).unwrap().starts_with("fixed-a"),"missing candidate handoff");
+            fs::write(workspace.join("b.txt"),"fixed-b").unwrap();
+            if prompt.contains("EDIT_INHERITED") {fs::write(workspace.join("a.txt"),"tampered").unwrap();}
+            if prompt.contains("EDIT_EOL") {fs::write(workspace.join("a.txt"),"fixed-a\n").unwrap();}
+        }
+    }
+    if objective.contains("TESTGEN_WRITE") && allowed_testgen {
+        fs::write(workspace.join("test_contract.txt"), "frozen-test-contract-v1").unwrap();
+    }
+    if objective.contains("TAMPER_FROZEN_TEST") && !allowed_testgen {
+        fs::write(workspace.join("test_contract.txt"), "tampered-by-codegen").unwrap();
     }
     if agentlet {
         if objective.contains("REVIEW_TAMPER") {fs::write(workspace.join("a.txt"),"tampered").unwrap();}
-        if objective.contains("REVIEW_OK") {
+        if objective.contains("REVIEW_OK") && prompt.contains("\"allowed_files\":[]") {
             assert!(fs::read_to_string(workspace.join("a.txt")).unwrap().starts_with("fixed-a"));
             assert_eq!(fs::read_to_string(workspace.join("b.txt")).unwrap(),"fixed-b");
             assert!(prompt.contains("agentlet_result"),"structured prior result not handed off");
         }
         let mut report=if objective.contains("BAD_REPORT") {"{\"schema_version\":1,\"outcome\":\"completed\",\"summary\":\"fake\",\"findings\":[],\"execute\":\"unapproved\"}".to_string()}
+        else if objective.contains("DEFER_ON_A") || (objective.contains("DEFER_IF_A_UNREADY") && allowed_b && !fs::read_to_string(workspace.join("a.txt")).unwrap().starts_with("fixed-a")) {"{\"schema_version\":1,\"outcome\":\"deferred\",\"summary\":\"Waiting on a.txt prerequisite interface\",\"findings\":[],\"next_objective\":\"WORK_A implement prerequisite interface\",\"blocked_on_paths\":[\"a.txt\"]}".to_string()}
         else if objective.contains("BLOCKED") {"{\"schema_version\":1,\"outcome\":\"blocked\",\"summary\":\"Needs operator attention\",\"findings\":[{\"severity\":\"error\",\"message\":\"Do not finish without a clean review\"}],\"next_objective\":\"Investigate the reported problem\"}".to_string()}
         else {"{\"schema_version\":1,\"outcome\":\"completed\",\"summary\":\"Specialist inspected its scope\",\"findings\":[],\"next_objective\":null}".to_string()};
         if let Some(context) = prompt.split("\"review_context\":{").nth(1) {

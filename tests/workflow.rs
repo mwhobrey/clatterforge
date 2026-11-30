@@ -46,7 +46,8 @@ fn worker() -> &'static Path {
                     .unwrap()
                     .success()
             );
-            fs::write(dir_root.as_path().join("index.js"), "//fixture").unwrap();
+            let index_bytes = b"//fixture";
+            fs::write(dir_root.as_path().join("index.js"), index_bytes).unwrap();
             (dir, exe)
         })
         .1
@@ -291,11 +292,15 @@ fn agentlet_fixture_with_review_evidence(
         purpose:"Implement only the assigned component".into(),
         instructions:"Respect the approved file scope and return a structured summary of the work and unresolved findings".into(),
         capability:Capability::EditApprovedFiles,completion_gate:false,
-            require_review_evidence: false,},
+            require_review_evidence: false,
+            error_grammars: Vec::new(),
+        },
         Definition {schema_version:1,id:"reviewer".into(),version:1,purpose:"Review the final candidate".into(),
             instructions:"Inspect the candidate and independently reported verification; make no candidate edits. Report unresolved errors honestly".into(),
             capability:Capability::Review,completion_gate:true,
-            require_review_evidence: require_review,}];
+            require_review_evidence: require_review,
+            error_grammars: Vec::new(),
+        }];
     for definition in definitions {
         let path = f.state.join(format!("{}.json", definition.id));
         fs::write(&path, serde_json::to_vec(&definition).unwrap()).unwrap();
@@ -622,6 +627,7 @@ fn agentlets_changed_cursor_entry_point_stops_before_planning() {
                 capability: clatterforge::agentlet::Capability::EditApprovedFiles,
                 completion_gate: false,
                 require_review_evidence: false,
+                error_grammars: Vec::new(),
             },
             "fixture",
         )
@@ -2637,6 +2643,7 @@ fn reviewer_needs_work_attributes_failure_to_implementer_and_multi_scope_router_
                 capability: Capability::Review,
                 completion_gate: true,
                 require_review_evidence: false,
+                error_grammars: Vec::new(),
             },
             "fixture",
         )
@@ -2986,6 +2993,7 @@ fn standard_task_quota_fallback_swaps_across_all_clis_and_review_gate() {
         capability: Capability::EditApprovedFiles,
         completion_gate: false,
         require_review_evidence: false,
+        error_grammars: Vec::new(),
     };
     let rev_def = Definition {
         schema_version: 1,
@@ -2996,6 +3004,7 @@ fn standard_task_quota_fallback_swaps_across_all_clis_and_review_gate() {
         capability: Capability::Review,
         completion_gate: true,
         require_review_evidence: false,
+        error_grammars: Vec::new(),
     };
 
     // Mirrors `onboard.rs` multi-CLI profile:
@@ -3287,6 +3296,7 @@ fn quota_fallback_handles_stage2_shared_worktree_and_long_jsonl_stream() {
         capability: Capability::EditApprovedFiles,
         completion_gate: false,
         require_review_evidence: false,
+        error_grammars: Vec::new(),
     };
 
     presets
@@ -3464,6 +3474,7 @@ fn quota_fallback_falls_back_to_local_when_cloud_clis_exhausted() {
         capability: Capability::EditApprovedFiles,
         completion_gate: false,
         require_review_evidence: false,
+        error_grammars: Vec::new(),
     };
 
     presets
@@ -3592,6 +3603,7 @@ fn verifier_timeout_records_step_result_and_escalates_blocked_agentlet_cleanly()
         capability: Capability::EditApprovedFiles,
         completion_gate: false,
         require_review_evidence: false,
+        error_grammars: Vec::new(),
     };
 
     presets
@@ -3693,6 +3705,7 @@ fn clear_tasks_removes_failed_workflow_and_children_while_preserving_pending_and
         capability: Capability::EditApprovedFiles,
         completion_gate: false,
         require_review_evidence: false,
+        error_grammars: Vec::new(),
     };
     let old = presets.get("worker-a").unwrap();
     presets
@@ -3859,6 +3872,7 @@ fn workflow_create_with_scope_overrides_edit_workers_and_keeps_reviewer_readonly
         capability: Capability::EditApprovedFiles,
         completion_gate: false,
         require_review_evidence: false,
+        error_grammars: Vec::new(),
     };
     let rev_def = Definition {
         schema_version: 1,
@@ -3869,6 +3883,7 @@ fn workflow_create_with_scope_overrides_edit_workers_and_keeps_reviewer_readonly
         capability: Capability::Review,
         completion_gate: true,
         require_review_evidence: false,
+        error_grammars: Vec::new(),
     };
     presets
         .bind_agentlet("worker-a", "impl-scoped", impl_def, "fixture")
@@ -3958,6 +3973,7 @@ fn execution_timeout_records_step_result_resets_workspace_and_fails_over_cleanly
         capability: Capability::EditApprovedFiles,
         completion_gate: false,
         require_review_evidence: false,
+        error_grammars: Vec::new(),
     };
     let codex_home = f._dir.path().join("exec-timeout-codex");
     fs::create_dir_all(&codex_home).unwrap();
@@ -4383,6 +4399,7 @@ fn shared_worktree_workflow_integration_ignores_untouched_oversized_scope_files(
             capability: Capability::EditApprovedFiles,
             completion_gate: false,
             require_review_evidence: false,
+            error_grammars: Vec::new(),
         },
         Definition {
             schema_version: 1,
@@ -4393,6 +4410,7 @@ fn shared_worktree_workflow_integration_ignores_untouched_oversized_scope_files(
             capability: Capability::Review,
             completion_gate: true,
             require_review_evidence: false,
+            error_grammars: Vec::new(),
         },
     ] {
         let path = state.join(format!("{}.json", definition.id));
@@ -5692,4 +5710,225 @@ fn required_review_is_invalidated_by_later_edits_without_losing_historical_evide
         .unwrap()
         .evidence_digest(&child)
         .unwrap();
+}
+
+#[test]
+fn rha_two_epoch_testgen_and_deferral_execute_end_to_end_and_protect_frozen_tests() {
+    use clatterforge::agentlet::{Capability, Definition};
+    let model = Model::new(vec![json!({"action":"finish","summary":"unused"})]);
+    let mut f = fixture(&model, 5);
+    fs::write(f.repo.join("test_contract.txt"), "initial-stub-test").unwrap();
+    git(&f.repo, &["add", "test_contract.txt"]).unwrap();
+    git(
+        &f.repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "add test_contract.txt",
+        ],
+    )
+    .unwrap();
+
+    let testgen_def = clatterforge::onboard::standard_testgen_definition();
+    let impl_def = Definition {
+        schema_version: 1,
+        id: "implementer".into(),
+        version: 1,
+        purpose: "Implement only the assigned component".into(),
+        instructions: "Respect the approved file scope and return a structured summary".into(),
+        capability: Capability::EditApprovedFiles,
+        completion_gate: false,
+        require_review_evidence: false,
+        error_grammars: Vec::new(),
+    };
+    let rev_def = Definition {
+        schema_version: 1,
+        id: "reviewer".into(),
+        version: 1,
+        purpose: "Review the final candidate".into(),
+        instructions: "Inspect the candidate and independently reported verification".into(),
+        capability: Capability::Review,
+        completion_gate: true,
+        require_review_evidence: true,
+        error_grammars: Vec::new(),
+    };
+
+    let mut presets = AgentPresets::open(&f.state).unwrap();
+    let old = presets.get("worker-a").unwrap();
+    for (base_name, spec_name, files, def) in [
+        (
+            "base-testgen",
+            "testgen-contract",
+            vec!["test_contract.txt".into()],
+            testgen_def,
+        ),
+        (
+            "base-b",
+            "implement-b",
+            vec!["b.txt".into()],
+            impl_def.clone(),
+        ),
+        ("base-a", "implement-a", vec!["a.txt".into()], impl_def),
+        ("base-rev", "review-final", vec![], rev_def),
+    ] {
+        presets
+            .create(
+                base_name,
+                f.repo.clone(),
+                old.backend.clone(),
+                if files.is_empty() {
+                    vec!["a.txt".into()]
+                } else {
+                    files
+                },
+                old.verification_files.clone(),
+                old.verify_executable.clone(),
+                old.verify_args.clone(),
+                5000,
+                5000,
+                None,
+                "fixture",
+            )
+            .unwrap();
+        presets
+            .bind_agentlet(base_name, spec_name, def, "fixture")
+            .unwrap();
+    }
+    drop(presets);
+
+    // Deliberately put implement-b BEFORE implement-a AND before testgen-contract in the catalog
+    // to prove `builtin:router-v1`:
+    // 1. Prioritizes Epoch 1 (`testgen-contract`) first,
+    // 2. Freezes `test_contract.txt` into `verification_files` after non-vacuous baseline failure,
+    // 3. Dispatches `implement-b`, which sees `a.txt` is unready and returns `outcome: "deferred"`,
+    // 4. Routes to `implement-a` (`WORK_A`),
+    // 5. Wakes `implement-b` (`WORK_B`),
+    // 6. Runs mandatory `review-final` completion gate and finishes at `AwaitingReview`!
+    let mut workflows = Workflows::open(&f.state).unwrap();
+    workflows
+        .create_profile(
+            "rha-full-profile".into(),
+            clatterforge::workflow::builtin_router_config(&f.state),
+            vec![
+                ("implement-b".into(), "Implement consumer b.txt".into()),
+                ("implement-a".into(), "Implement parser a.txt".into()),
+                (
+                    "testgen-contract".into(),
+                    "Synthesize frozen test contract".into(),
+                ),
+                ("review-final".into(), "Review final candidate".into()),
+            ],
+            5,
+            5000,
+            "fixture".into(),
+        )
+        .unwrap();
+    let created = workflows
+        .create(
+            "rha-full-profile",
+            "TESTGEN_WRITE DEFER_IF_A_UNREADY WORK_B REVIEW_OK".into(),
+            "All checks pass".into(),
+        )
+        .unwrap();
+    let digest = created.assignment.digest().unwrap();
+    f.workflow = workflows
+        .approve(&created.id, created.revision, &digest, "fixture")
+        .unwrap();
+
+    let done = run(&f);
+    assert_eq!(done.status, AgentStatus::AwaitingReview, "{:?}", done.error);
+    let step_workers: Vec<&str> = done.steps.iter().map(|s| s.worker.as_str()).collect();
+    assert_eq!(
+        step_workers,
+        vec![
+            "testgen-contract",
+            "implement-b",
+            "implement-a",
+            "implement-b",
+            "review-final"
+        ]
+    );
+    assert_eq!(
+        done.steps[0].result.as_ref().unwrap()["testgen_epoch_frozen"],
+        true
+    );
+    assert_eq!(
+        done.steps[1].result.as_ref().unwrap()["agentlet_result"]["outcome"],
+        "deferred"
+    );
+    // Verify that `implement-b` and `implement-a` received `test_contract.txt` in their protected `verification_files`!
+    let agents = Agents::open(&f.state).unwrap();
+    for step in &done.steps[1..] {
+        let child = agents.task(&step.task_id).unwrap();
+        assert!(
+            child
+                .assignment
+                .spec
+                .verification_files
+                .contains(&"test_contract.txt".to_string()),
+            "frozen test file missing from codegen child verification_files: {:?}",
+            child.assignment.spec.verification_files
+        );
+    }
+
+    // 2. Now prove the anti-tampering guarantee across the Epoch Boundary:
+    // If a codegen worker attempts to modify `test_contract.txt` during Epoch 2, the host scope
+    // check rejects the stage before verification can certify it (`worktree change outside approved files: test_contract.txt`).
+    // Use `max_steps: 2` so it stops immediately after the tampered codegen step.
+    let mut workflows = Workflows::open(&f.state).unwrap();
+    workflows
+        .create_profile(
+            "rha-tamper-profile".into(),
+            clatterforge::workflow::builtin_router_config(&f.state),
+            vec![
+                ("implement-a".into(), "Implement parser a.txt".into()),
+                (
+                    "testgen-contract".into(),
+                    "Synthesize frozen test contract".into(),
+                ),
+            ],
+            2,
+            5000,
+            "fixture".into(),
+        )
+        .unwrap();
+    let tamper_wf = workflows
+        .create(
+            "rha-tamper-profile",
+            "TESTGEN_WRITE TAMPER_FROZEN_TEST WORK_A".into(),
+            "Codegen tampering must fail".into(),
+        )
+        .unwrap();
+    let tamper_digest = tamper_wf.assignment.digest().unwrap();
+    let approved_tamper = workflows
+        .approve(&tamper_wf.id, tamper_wf.revision, &tamper_digest, "fixture")
+        .unwrap();
+    let tamper_done = workflows
+        .run(&approved_tamper.id, approved_tamper.revision)
+        .unwrap();
+    assert_eq!(tamper_done.status, AgentStatus::NeedsWork);
+    assert_eq!(
+        tamper_done.steps.len(),
+        2,
+        "expected testgen then tampered codegen step"
+    );
+    let tampered_child = Agents::open(&f.state)
+        .unwrap()
+        .task(&tamper_done.steps[1].task_id)
+        .unwrap();
+    assert_eq!(tampered_child.status, AgentStatus::NeedsWork);
+    let tamper_err = tampered_child.error.as_deref().unwrap_or_default();
+    assert!(
+        tamper_err.contains("test_contract.txt")
+            && (tamper_err.contains("worktree change outside approved files")
+                || tamper_err.contains("protected verification source changed")),
+        "expected frozen test tamper rejection, got: {:?}",
+        tampered_child.error
+    );
 }
