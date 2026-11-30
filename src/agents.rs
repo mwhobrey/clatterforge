@@ -841,6 +841,18 @@ impl LocalAgentPolicy {
 const LOCAL_CONTEXT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const LOCAL_CONTEXT_MANIFEST_MAX_BYTES: usize = 512 * 1024;
 
+/// `text` cut to at most `max` bytes at a character boundary.
+fn truncate_utf8(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
 /// Content digests of `files` under `workspace`; `None` marks a file that is absent or unreadable.
 fn editable_file_digests(
     workspace: &Path,
@@ -872,8 +884,14 @@ impl Drop for TempFileGuard {
 /// and a malformed deferral must not be mistaken for a finished edit.
 fn local_worker_declared_deferral(receipt: &ProcessReceipt) -> bool {
     let log = &receipt.stdout;
+    // The worker's answer line is small by construction. Output that overflowed the capture
+    // cannot be read for an outcome, so it is uncertain and handled as a possible deferral
+    // rather than as a finished edit.
+    if log.truncated {
+        return true;
+    }
     if log.artifact.bytes > 4 * 1024 * 1024 {
-        return false;
+        return true;
     }
     let Ok(bytes) = fs::read(&log.artifact.path) else {
         return false;
@@ -1203,10 +1221,17 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
         }
     }
 
-    let summary = parsed
-        .get("summary")
-        .and_then(|s| s.as_str())
-        .unwrap_or("Completed local-model file edits");
+    // The answer line is a compact report that must stay far below the host's 64 KiB stdout
+    // capture, so the host never has to guess about a truncated answer: free text is cut to a
+    // fixed size and an unreasonable deferral is refused here rather than printed.
+    let summary = truncate_utf8(
+        parsed
+            .get("summary")
+            .and_then(|s| s.as_str())
+            .unwrap_or("Completed local-model file edits"),
+        2048,
+    );
+    let summary = summary.as_str();
     let raw_outcome = parsed
         .get("outcome")
         .and_then(|o| o.as_str())
@@ -1220,10 +1245,14 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
                 .collect()
         })
         .unwrap_or_default();
+    ensure!(
+        blocked_on_paths.len() <= 64 && blocked_on_paths.iter().all(|p| p.len() <= 512),
+        "a deferral may name at most 64 prerequisite paths of at most 512 bytes each"
+    );
     let next_objective = parsed
         .get("next_objective")
         .and_then(|n| n.as_str())
-        .map(str::to_string);
+        .map(|n| truncate_utf8(n, 1024));
     let report = if raw_outcome == "deferred" && !blocked_on_paths.is_empty() {
         serde_json::json!({
             "schema_version": 1,
@@ -1499,6 +1528,10 @@ pub struct AgentTask {
     pub workspace_warning: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempt_history: Vec<ArchivedAgentAttempt>,
+    /// Set when the independent verifier changed the testgen contract files it was evaluating.
+    /// The stage is rejected, and a workflow must not freeze those files as a contract.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verifier_changed_contract: bool,
 }
 
 /// M10.3 Phase 4: a heuristic, non-blocking warning for the real Windows
@@ -1925,6 +1958,7 @@ impl Agents {
             review: None,
             workspace_warning: None,
             attempt_history: Vec::new(),
+            verifier_changed_contract: false,
         };
         let record = serde_json::to_string(&task)?;
         let tx = self
@@ -2163,6 +2197,7 @@ impl Agents {
                 || t.error.is_some()
                 || t.review.is_some()
                 || t.agentlet_result.is_some();
+            t.verifier_changed_contract = false;
             if has_attempt {
                 t.attempt_history.push(ArchivedAgentAttempt {
                     execution: t.execution.take(),
@@ -3136,6 +3171,10 @@ impl Agents {
                     &task.assignment.spec.allowed_files,
                 )
         {
+            self.mutate_current(id, "verifier_changed_contract", "Agents::execute", |t| {
+                t.verifier_changed_contract = true;
+                Ok(())
+            })?;
             self.retain_partial_patch(id)?;
             return self.finish(
                 id,
