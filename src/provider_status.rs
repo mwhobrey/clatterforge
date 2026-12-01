@@ -55,9 +55,11 @@ pub fn probe_all_providers_with_options(
     if refresh_cache {
         crate::agents::clear_cursor_model_cache();
         crate::agents::clear_agy_model_cache();
+        crate::agents::clear_grok_model_cache();
     }
     let providers = vec![
         probe_ollama_provider(endpoint),
+        probe_grok_provider(),
         probe_cursor_provider(),
         probe_codex_provider(),
         probe_agy_provider(),
@@ -406,6 +408,57 @@ pub fn probe_agy_provider() -> ProviderStatusItem {
     }
 }
 
+pub fn probe_grok_provider() -> ProviderStatusItem {
+    let Some(grok_bin) = crate::onboard::find_grok() else {
+        return ProviderStatusItem {
+            id: "grok".into(),
+            name: "Grok Build".into(),
+            available: false,
+            authenticated: false,
+            dispatchable: true,
+            user_email: None,
+            tier: None,
+            version: None,
+            details: "grok CLI not found on PATH or ~/.grok/bin".into(),
+            quota_type: "provider_managed".into(),
+            reset_description: None,
+            models: Vec::new(),
+        };
+    };
+    let version = probe_text(&grok_bin, &["--version"]);
+    let live_models = crate::agents::discover_grok_models(&grok_bin);
+    let authenticated = !live_models.is_empty();
+    let details = if authenticated {
+        format!(
+            "SpaceXSI account · {} · {} live models",
+            version.as_deref().unwrap_or("unknown"),
+            live_models.len()
+        )
+    } else {
+        "Installed · Run 'grok login' to sign in".into()
+    };
+    ProviderStatusItem {
+        id: "grok".into(),
+        name: "Grok Build".into(),
+        available: true,
+        authenticated,
+        dispatchable: true,
+        user_email: None,
+        tier: if authenticated {
+            Some("SpaceXSI account".into())
+        } else {
+            None
+        },
+        version,
+        details,
+        quota_type: "provider_managed".into(),
+        reset_description: Some(
+            "Managed by the SpaceXSI account (live model catalog via grok models)".into(),
+        ),
+        models: live_models,
+    }
+}
+
 pub fn probe_claude_provider() -> ProviderStatusItem {
     let claude_bin = crate::onboard::find_binary_on_path("claude");
     let Some(claude_bin) = claude_bin else {
@@ -650,11 +703,12 @@ mod tests {
     fn test_probe_all_providers_does_not_panic() {
         let temp = tempfile::tempdir().unwrap();
         let report = probe_all_providers(temp.path(), None);
-        assert_eq!(report.providers.len(), 5);
+        assert_eq!(report.providers.len(), 6);
         assert!(report.providers.iter().any(|p| p.id == "ollama"));
         assert!(report.providers.iter().any(|p| p.id == "cursor"));
         assert!(report.providers.iter().any(|p| p.id == "codex"));
         assert!(report.providers.iter().any(|p| p.id == "agy"));
+        assert!(report.providers.iter().any(|p| p.id == "grok"));
         assert!(report.providers.iter().any(|p| p.id == "claude"));
     }
 
