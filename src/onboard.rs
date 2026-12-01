@@ -1375,8 +1375,12 @@ pub fn execute_onboard_with_progress(
     // Automatic selection drops the Cursor fallback in favour of grok, so a `grok` that cannot be
     // inspected (not executable, or too old for the flags we pass) must not count. An explicit
     // `--worker grok` keeps the inspection error instead.
+    // It must also list models: a signed-out grok lists none, and its presets would then carry
+    // guessed model names that fail until the operator signs in.
     let grok_available = find_grok_in(env).filter(|path| {
-        !req.workers.is_empty() || GrokAgentPolicy::inspect(path, "grok-probe".into()).is_ok()
+        !req.workers.is_empty()
+            || (GrokAgentPolicy::inspect(path, "grok-probe".into()).is_ok()
+                && !crate::agents::discover_grok_models(path).is_empty())
     });
 
     let base_name = req.profile_name.clone();
