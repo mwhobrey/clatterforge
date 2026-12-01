@@ -1357,7 +1357,12 @@ pub fn execute_onboard_with_progress(
     let cursor_available = find_cursor_agent_in(env);
     let codex_available = find_codex_in(env);
     let agy_available = find_agy_in(env);
-    let grok_available = find_grok_in(env);
+    // Automatic selection drops the Cursor fallback in favour of grok, so a `grok` that cannot be
+    // inspected (not executable, or too old for the flags we pass) must not count. An explicit
+    // `--worker grok` keeps the inspection error instead.
+    let grok_available = find_grok_in(env).filter(|path| {
+        !req.workers.is_empty() || GrokAgentPolicy::inspect(path, "grok-probe".into()).is_ok()
+    });
 
     let base_name = req.profile_name.clone();
 
