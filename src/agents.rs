@@ -656,6 +656,219 @@ pub fn parse_agy_models_output(text: &str) -> Vec<String> {
     models
 }
 
+/// Pinned Grok Build CLI (`grok`) coding backend policy.
+///
+/// Contract confirmed live against grok 1.0.97 on Windows (November 30, 2026):
+/// - a headless run (`-p`) cannot ask for approval, so without an allow rule a write is refused
+///   and the process still exits 0 with `stopReason: "cancelled"`; `--allow Edit` permits file
+///   edits only, and `--deny Bash` removes shell access (a deny rule always wins);
+/// - `--output-format json` prints one pretty-printed JSON document on stdout, whose `text` is
+///   the answer and whose `stopReason` is `end_turn` on success;
+/// - `--sandbox enabled` only warns on Windows ("no sandbox enforcement for this platform"), so
+///   `disabled` is passed and the worktree, file-scope check, verifier and human review remain the
+///   enforced boundary.
+///
+/// `--always-approve` is deliberately not used. Native binary, so it is hash-pinned like `agy`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrokAgentPolicy {
+    pub executable: Executable,
+    pub version: String,
+    pub model: String,
+}
+
+impl GrokAgentPolicy {
+    pub fn inspect(executable: &Path, model: String) -> Result<Self> {
+        let executable = Executable::new(executable)?;
+        ensure!(
+            !model.trim().is_empty() && model.len() <= 128 && !model.contains(['\0', '\n', '\r']),
+            "invalid pinned grok model"
+        );
+        let mut ver_cmd = Command::new(&executable.path);
+        ver_cmd.arg("--version");
+        let ver_res = bounded_output(&mut ver_cmd, 10_000, 16_384)?;
+        ensure!(ver_res.exit_code == Some(0), "grok --version probe failed");
+        let version = String::from_utf8(ver_res.stdout.bytes)?.trim().to_owned();
+        ensure!(
+            !version.is_empty() && version.len() <= 256,
+            "invalid grok version output"
+        );
+        let mut help_cmd = Command::new(&executable.path);
+        help_cmd.arg("--help");
+        let help_res = bounded_output(&mut help_cmd, 10_000, 65_536)?;
+        let help = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&help_res.stdout.bytes),
+            String::from_utf8_lossy(&help_res.stderr.bytes)
+        );
+        for flag in [
+            "--single",
+            "--output-format",
+            "--model",
+            "--cwd",
+            "--allow",
+            "--deny",
+            "--sandbox",
+            "--no-memory",
+            "--no-subagents",
+            "--disable-web-search",
+        ] {
+            ensure!(
+                help.contains(flag),
+                "installed grok CLI lacks required flag {flag}"
+            );
+        }
+        let policy = Self {
+            executable,
+            version,
+            model,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.validate_with_seen(&mut std::collections::HashSet::new())
+    }
+    pub(crate) fn validate_with_seen(
+        &self,
+        seen: &mut std::collections::HashSet<(PathBuf, String)>,
+    ) -> Result<()> {
+        self.executable.validate_with_seen(seen)?;
+        ensure!(
+            !self.version.is_empty() && self.version.len() <= 256,
+            "invalid pinned grok version"
+        );
+        ensure!(
+            !self.model.trim().is_empty()
+                && self.model.len() <= 128
+                && !self.model.contains(['\0', '\n', '\r']),
+            "invalid pinned grok model"
+        );
+        Ok(())
+    }
+
+    pub fn command(&self, prompt: &str, workspace: &Path) -> PinnedCommand {
+        self.command_with_model(prompt, workspace, &self.model)
+    }
+
+    pub(crate) fn command_with_model(
+        &self,
+        prompt: &str,
+        workspace: &Path,
+        model: &str,
+    ) -> PinnedCommand {
+        let selected_model = if model.trim().is_empty() {
+            self.model.clone()
+        } else {
+            model.to_string()
+        };
+        PinnedCommand {
+            executable: self.executable.clone(),
+            args: vec![
+                "-p".into(),
+                prompt.into(),
+                "--output-format".into(),
+                "json".into(),
+                "--model".into(),
+                selected_model,
+                "--cwd".into(),
+                workspace.to_string_lossy().into_owned(),
+                "--allow".into(),
+                "Edit".into(),
+                "--deny".into(),
+                "Bash".into(),
+                "--sandbox".into(),
+                "disabled".into(),
+                "--no-memory".into(),
+                "--no-subagents".into(),
+                "--disable-web-search".into(),
+            ],
+        }
+    }
+
+    pub fn discover_live_models(&self) -> Vec<String> {
+        discover_grok_models(&self.executable.path)
+    }
+}
+
+const GROK_MODEL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+type GrokModelCache =
+    std::sync::Mutex<std::collections::HashMap<PathBuf, (std::time::Instant, Vec<String>)>>;
+
+static GROK_CACHE: std::sync::OnceLock<GrokModelCache> = std::sync::OnceLock::new();
+
+pub fn clear_grok_model_cache() {
+    if let Some(cache) = GROK_CACHE.get()
+        && let Ok(mut entries) = cache.lock()
+    {
+        entries.clear();
+    }
+}
+
+pub fn discover_grok_models(executable: &Path) -> Vec<String> {
+    let cache = GROK_CACHE.get_or_init(Default::default);
+    let key = executable.to_path_buf();
+    if let Ok(entries) = cache.lock()
+        && let Some((at, models)) = entries.get(&key)
+        && at.elapsed() < GROK_MODEL_CACHE_TTL
+    {
+        return models.clone();
+    }
+    let models = discover_grok_models_uncached(executable);
+    if let Ok(mut entries) = cache.lock() {
+        entries.insert(key, (std::time::Instant::now(), models.clone()));
+    }
+    models
+}
+
+fn discover_grok_models_uncached(executable: &Path) -> Vec<String> {
+    let mut command = Command::new(executable);
+    command.arg("models");
+    let Ok(result) = bounded_output(&mut command, 8_000, 65_536) else {
+        return Vec::new();
+    };
+    if result.exit_code != Some(0) {
+        return Vec::new();
+    }
+    let Ok(text) = String::from_utf8(result.stdout.bytes) else {
+        return Vec::new();
+    };
+    parse_grok_models_output(&text)
+}
+
+/// Parses `grok models` output into deduplicated model slugs. Only the bullet lines under
+/// "Available models:" count (`  * grok-4.7 (default)`, `  - grok-4.6`); the login and default
+/// model header lines are ignored.
+pub fn parse_grok_models_output(text: &str) -> Vec<String> {
+    let mut models = Vec::new();
+    let mut in_list = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.to_ascii_lowercase().starts_with("available models") {
+            in_list = true;
+            continue;
+        }
+        if !in_list {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix(['*', '-']) else {
+            continue;
+        };
+        let slug = rest.split_whitespace().next().unwrap_or("");
+        if !slug.is_empty()
+            && slug.len() <= 128
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+            && !models.iter().any(|m| m == slug)
+        {
+            models.push(slug.to_string());
+        }
+    }
+    models
+}
+
 /// Cost and capability tier for model/CLI routing.
 /// `Local` (zero API cost, local Ollama model) < `Fast` (economy/fast CLI models)
 /// < `Standard` (balanced general models) < `Frontier` (deep reasoning / frontier models).
@@ -708,6 +921,10 @@ impl ModelTier {
             || m.contains("deepseek-coder")
         {
             return Self::Local;
+        }
+        // Grok's own "-fast" variants (`grok-4.7-build-fast`) are its economy tier.
+        if target == "grok" && has("fast") {
+            return Self::Fast;
         }
         // Fast / Economy models across Cursor and Codex (both classic and live 2026 slugs)
         if m == "auto"
@@ -1295,6 +1512,7 @@ pub enum AgentBackend {
     CursorAgent(CursorAgentPolicy),
     Codex(crate::codex::CodexPolicy),
     Agy(AgyAgentPolicy),
+    Grok(GrokAgentPolicy),
     Local(LocalAgentPolicy),
 }
 impl AgentBackend {
@@ -1313,6 +1531,7 @@ impl AgentBackend {
             Self::CursorAgent(_) => "cursor-agent",
             Self::Codex(_) => "codex",
             Self::Agy(_) => "agy",
+            Self::Grok(_) => "grok",
             Self::Local(_) => "local-model",
         }
     }
@@ -1321,6 +1540,7 @@ impl AgentBackend {
             Self::CursorAgent(policy) => &policy.model,
             Self::Codex(policy) => &policy.model,
             Self::Agy(policy) => &policy.model,
+            Self::Grok(policy) => &policy.model,
             Self::Local(policy) => &policy.model,
         }
     }
@@ -1329,6 +1549,7 @@ impl AgentBackend {
             Self::CursorAgent(policy) => &policy.version,
             Self::Codex(policy) => &policy.version,
             Self::Agy(policy) => &policy.version,
+            Self::Grok(policy) => &policy.version,
             Self::Local(policy) => &policy.version,
         }
     }
@@ -1342,6 +1563,7 @@ impl AgentBackend {
             Self::CursorAgent(policy) => policy.discover_live_models(),
             Self::Codex(policy) => policy.discover_live_models(),
             Self::Agy(policy) => policy.discover_live_models(),
+            Self::Grok(policy) => policy.discover_live_models(),
             Self::Local(policy) => vec![policy.model.clone()],
         }
     }
@@ -1374,6 +1596,7 @@ impl AgentBackend {
             Self::CursorAgent(policy) => policy.validate_with_seen(seen),
             Self::Codex(policy) => policy.validate_with_seen(seen),
             Self::Agy(policy) => policy.validate_with_seen(seen),
+            Self::Grok(policy) => policy.validate_with_seen(seen),
             Self::Local(policy) => policy.validate_with_seen(seen),
         }
     }
@@ -1406,6 +1629,7 @@ impl AgentBackend {
             Self::Agy(policy) => {
                 policy.command_with_model_and_effort(prompt, workspace, model, effort)
             }
+            Self::Grok(policy) => policy.command_with_model(prompt, workspace, model),
             Self::Local(policy) => policy.command_with_model(prompt, workspace, model),
         }
     }
@@ -1415,7 +1639,9 @@ impl AgentBackend {
     fn process(&self, executable: &Path) -> Command {
         match self {
             Self::CursorAgent(_) => cursor_process(executable),
-            Self::Codex(_) | Self::Agy(_) | Self::Local(_) => Command::new(executable),
+            Self::Codex(_) | Self::Agy(_) | Self::Grok(_) | Self::Local(_) => {
+                Command::new(executable)
+            }
         }
     }
 }
@@ -2863,6 +3089,22 @@ impl Agents {
                 .context("missing AGY mode policy")?;
             command.args[flag + 1] = "plan".into();
         }
+        if matches!(task.assignment.backend, AgentBackend::Grok(_))
+            && task
+                .assignment
+                .spec
+                .agentlet
+                .as_ref()
+                .is_some_and(|a| a.capability == crate::agentlet::Capability::Review)
+        {
+            // A review agentlet is read-only: swap the edit allowance for an edit denial.
+            let flag = command
+                .args
+                .iter()
+                .position(|a| a == "--allow")
+                .context("missing Grok permission policy")?;
+            command.args[flag] = "--deny".into();
+        }
         let mut process = task.assignment.backend.process(&command.executable.path);
         // Agentlets always run on the allowlist; every preset assignment since #34 does too.
         let passthrough = task
@@ -2896,7 +3138,9 @@ impl Agents {
             limit_enforced,
         );
         let capture_cap = match task.assignment.backend {
-            AgentBackend::Agy(_) | AgentBackend::Codex(_) => 4 * 1024 * 1024,
+            AgentBackend::Agy(_) | AgentBackend::Codex(_) | AgentBackend::Grok(_) => {
+                4 * 1024 * 1024
+            }
             _ => 65_536,
         };
         let handle = OwnedProcess::spawn(
@@ -3452,6 +3696,84 @@ impl Agents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grok_models_listing_keeps_only_the_available_models_in_order() {
+        // Copied from `grok models` (grok 1.0.97, Windows, November 30, 2026).
+        let text = "You are logged in with grok.com.\n\nDefault model: grok-4.7\n\nAvailable models:\n  * grok-4.7 (default)\n  - grok-4.7-build-fast\n  - grok-4.6\n  - grok-4.5\n";
+        assert_eq!(
+            parse_grok_models_output(text),
+            ["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"]
+        );
+        // Header-only, signed-out and malformed listings yield nothing, never a guess.
+        assert!(parse_grok_models_output("You are not logged in.").is_empty());
+        assert!(parse_grok_models_output("- grok-4.7\n").is_empty());
+        assert_eq!(
+            parse_grok_models_output("Available models:\n  - a b\n  - a b\n  - bad/slug\n"),
+            ["a"]
+        );
+    }
+
+    #[test]
+    fn grok_tiers_treat_only_fast_variants_as_economy() {
+        assert_eq!(
+            ModelTier::infer("grok", "grok-4.7-build-fast"),
+            ModelTier::Fast
+        );
+        assert_eq!(ModelTier::infer("grok", "grok-4.7"), ModelTier::Standard);
+        // The rule is scoped to Grok: another target's "fast" slug keeps its own meaning.
+        assert_eq!(
+            ModelTier::infer("cursor-agent", "grok-4.7-build-fast"),
+            ModelTier::Standard
+        );
+    }
+
+    #[test]
+    fn grok_command_allows_edits_denies_shell_and_never_always_approves() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir
+            .path()
+            .join(format!("grok{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&exe, b"fake").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let policy = GrokAgentPolicy {
+            executable: Executable::new(&exe).unwrap(),
+            version: "grok 1.0.97".into(),
+            model: "grok-4.6".into(),
+        };
+        let ws = dir.path().join("ws");
+        let command = policy.command_with_model("do it", &ws, "grok-4.7");
+        let args = &command.args;
+        let value = |name: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+        };
+        assert_eq!(value("-p").as_deref(), Some("do it"));
+        assert_eq!(value("--model").as_deref(), Some("grok-4.7"));
+        assert_eq!(value("--allow").as_deref(), Some("Edit"));
+        assert_eq!(value("--deny").as_deref(), Some("Bash"));
+        assert_eq!(value("--sandbox").as_deref(), Some("disabled"));
+        assert_eq!(value("--cwd").unwrap(), ws.to_string_lossy());
+        for forbidden in [
+            "--always-approve",
+            "--yolo",
+            "--dangerously-skip-permissions",
+        ] {
+            assert!(
+                !args.iter().any(|a| a == forbidden),
+                "{forbidden} must not be passed"
+            );
+        }
+        // An empty requested model falls back to the pinned one.
+        let fallback = policy.command_with_model("x", &ws, " ");
+        assert!(fallback.args.iter().any(|a| a == "grok-4.6"));
+    }
 
     #[test]
     fn protected_file_hash_covers_bytes_beyond_the_editable_text_limit() {

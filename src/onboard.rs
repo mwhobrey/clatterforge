@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use crate::{
     agent_preset::AgentPresets,
     agentlet::{Capability, Definition},
-    agents::{AgentBackend, AgyAgentPolicy, CursorAgentPolicy, LocalAgentPolicy, ModelTier},
+    agents::{
+        AgentBackend, AgyAgentPolicy, CursorAgentPolicy, GrokAgentPolicy, LocalAgentPolicy,
+        ModelTier,
+    },
     codex::{CodexPolicy, Executable, PinnedCommand},
     inference::{
         config::{Config, EndpointAccess, Target},
@@ -308,6 +311,28 @@ pub fn find_agy_in(env: &DiscoveryEnv) -> Option<PathBuf> {
             .flatten()
         {
             let candidate = base.join(".local").join("bin").join(&bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    })
+}
+
+pub fn find_grok() -> Option<PathBuf> {
+    find_grok_in(&DiscoveryEnv::from_process())
+}
+
+/// The Grok Build CLI: `grok` on PATH, else the installer's own `~/.grok/bin` location (the
+/// installer does not always put it on the PATH of an already-running process).
+pub fn find_grok_in(env: &DiscoveryEnv) -> Option<PathBuf> {
+    find_binary_in("grok", env).or_else(|| {
+        let bin_name = format!("grok{}", std::env::consts::EXE_SUFFIX);
+        for base in [env.user_profile.as_ref(), env.home.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let candidate = base.join(".grok").join("bin").join(&bin_name);
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -970,6 +995,20 @@ pub fn probe_environment_in(
         });
     }
 
+    if let Some(grok_exe) = find_grok_in(env) {
+        detected_clis.push(DetectedCli {
+            name: "grok".into(),
+            available: true,
+            details: format!("grok: {}", grok_exe.display()),
+        });
+    } else {
+        detected_clis.push(DetectedCli {
+            name: "grok".into(),
+            available: false,
+            details: "grok CLI not found on PATH or ~/.grok/bin".into(),
+        });
+    }
+
     let (ollama_running, mut available_models, _ollama_recommended) = probe_ollama(endpoint);
     if !available_models.iter().any(|m| {
         m.name
@@ -1311,13 +1350,17 @@ pub fn execute_onboard_with_progress(
     let cursor_available = find_cursor_agent_in(env);
     let codex_available = find_codex_in(env);
     let agy_available = find_agy_in(env);
+    let grok_available = find_grok_in(env);
 
     let base_name = req.profile_name.clone();
 
     for worker in &req.workers {
         ensure!(
-            matches!(worker.as_str(), "local" | "cursor" | "codex" | "agy"),
-            "unknown worker '{worker}'; expected one of: local, cursor, codex, agy"
+            matches!(
+                worker.as_str(),
+                "local" | "cursor" | "codex" | "agy" | "grok"
+            ),
+            "unknown worker '{worker}'; expected one of: local, cursor, codex, agy, grok"
         );
     }
     let local_requested = req.workers.iter().any(|w| w == "local");
@@ -1328,16 +1371,20 @@ pub fn execute_onboard_with_progress(
 
     let use_local = !use_builtin_router
         && (req.workers.contains(&"local".to_string()) || req.workers.is_empty());
+    let use_grok = req.workers.contains(&"grok".to_string())
+        || (req.workers.is_empty() && grok_available.is_some());
+    // Grok Build succeeds the Cursor CLI: with no explicit worker list, `cursor-agent` is only
+    // the fallback for a machine that has no `grok`. `--worker cursor` still asks for it.
     let use_cursor = req.workers.contains(&"cursor".to_string())
-        || (req.workers.is_empty() && cursor_available.is_some());
+        || (req.workers.is_empty() && cursor_available.is_some() && grok_available.is_none());
     let use_codex = req.workers.contains(&"codex".to_string())
         || (req.workers.is_empty() && codex_available.is_some());
     let use_agy = req.workers.contains(&"agy".to_string())
         || (req.workers.is_empty() && agy_available.is_some());
 
     ensure!(
-        use_cursor || use_codex || use_agy,
-        "at least one coding CLI worker (cursor, codex, or agy) must be configured and available; the local worker only supplements them"
+        use_cursor || use_codex || use_agy || use_grok,
+        "at least one coding CLI worker (grok, cursor, codex, or agy) must be configured and available; the local worker only supplements them"
     );
 
     let (gen_timeout, verif_timeout, idle_timeout) = if req.low_spec {
@@ -1390,6 +1437,12 @@ pub fn execute_onboard_with_progress(
         "agy-frontier-base",
         "agy-implementer",
         "agy-frontier-implementer",
+        "grok-fast-base",
+        "grok-base",
+        "grok-fast-implementer",
+        "grok-implementer",
+        "grok-frontier-base",
+        "grok-frontier-implementer",
         "reviewer",
     ]
     .iter()
@@ -1896,7 +1949,7 @@ pub fn execute_onboard_with_progress(
                 .cloned()
                 .unwrap_or_else(|| standard_agy_model.clone());
 
-            let agy_only = !use_cursor && !use_codex;
+            let agy_only = !use_cursor && !use_codex && !use_grok;
             if agy_only {
                 let fast_base_name = format!("{base_name}-agy-fast-base");
                 let fast_backend =
@@ -2003,6 +2056,152 @@ pub fn execute_onboard_with_progress(
                 let rev_preset_name = format!("{base_name}-reviewer");
                 presets.bind_agentlet(
                     &agy_base_name,
+                    &rev_preset_name,
+                    standard_reviewer_definition(),
+                    &req.by,
+                )?;
+                presets.set_routing_policy(
+                    &rev_preset_name,
+                    Some(ModelTier::Standard),
+                    Vec::new(),
+                )?;
+                worker_pairs.push((
+                    rev_preset_name,
+                    "Review candidate against requirements and run independent tests".into(),
+                ));
+            }
+        }
+
+        if use_grok {
+            on_progress(
+                "grok",
+                "Discovering Grok CLI & live model catalog",
+                60,
+                0,
+                0,
+            );
+            let grok_exe = grok_available.clone().context(
+                "Grok worker requested but grok executable not found on PATH or ~/.grok/bin",
+            )?;
+            let live_grok = crate::agents::discover_grok_models(&grok_exe);
+            let grok_catalog: Vec<String> = if live_grok.is_empty() {
+                vec!["grok-4.7".into(), "grok-4.7-build-fast".into()]
+            } else {
+                live_grok
+            };
+            // `grok models` lists the default (newest) model first, and a model's name does not
+            // say how capable it is, so the ladder is positional: the default model is the
+            // frontier worker, the next non-"-fast" model the standard one, and a "-fast"
+            // variant the economy one. A machine that lists a single model uses it for all.
+            let full_models: Vec<&String> = grok_catalog
+                .iter()
+                .filter(|m| ModelTier::infer("grok", m) != ModelTier::Fast)
+                .collect();
+            let frontier_grok_model = full_models
+                .first()
+                .map(|m| (*m).clone())
+                .unwrap_or_else(|| grok_catalog[0].clone());
+            let standard_grok_model = full_models
+                .get(1)
+                .map(|m| (*m).clone())
+                .unwrap_or_else(|| frontier_grok_model.clone());
+            let fast_grok_model = grok_catalog
+                .iter()
+                .find(|m| ModelTier::infer("grok", m) == ModelTier::Fast)
+                .cloned()
+                .unwrap_or_else(|| standard_grok_model.clone());
+
+            let fast_base_name = format!("{base_name}-grok-fast-base");
+            presets.create(
+                &fast_base_name,
+                repo.checkout.clone(),
+                AgentBackend::Grok(GrokAgentPolicy::inspect(&grok_exe, fast_grok_model)?),
+                req.allowed_files.clone(),
+                req.verification_files.clone(),
+                req.verifier_executable.clone(),
+                req.verifier_args.clone(),
+                gen_timeout,
+                verif_timeout,
+                idle_timeout,
+                &req.by,
+            )?;
+            let fast_impl_name = format!("{base_name}-grok-fast-implementer");
+            presets.bind_agentlet(
+                &fast_base_name,
+                &fast_impl_name,
+                standard_implementer_definition(),
+                &req.by,
+            )?;
+            presets.set_routing_policy(&fast_impl_name, Some(ModelTier::Fast), Vec::new())?;
+            worker_pairs.push((
+                fast_impl_name,
+                "Implement routine or boilerplate coding changes using the fast Grok model".into(),
+            ));
+
+            let grok_base_name = format!("{base_name}-grok-base");
+            presets.create(
+                &grok_base_name,
+                repo.checkout.clone(),
+                AgentBackend::Grok(GrokAgentPolicy::inspect(&grok_exe, standard_grok_model)?),
+                req.allowed_files.clone(),
+                req.verification_files.clone(),
+                req.verifier_executable.clone(),
+                req.verifier_args.clone(),
+                gen_timeout,
+                verif_timeout,
+                idle_timeout,
+                &req.by,
+            )?;
+            let grok_impl_name = format!("{base_name}-grok-implementer");
+            presets.bind_agentlet(
+                &grok_base_name,
+                &grok_impl_name,
+                standard_implementer_definition(),
+                &req.by,
+            )?;
+            presets.set_routing_policy(&grok_impl_name, Some(ModelTier::Standard), Vec::new())?;
+            worker_pairs.push((
+                grok_impl_name,
+                "Implement standard coding changes in approved files using Grok Build".into(),
+            ));
+
+            let grok_frontier_base_name = format!("{base_name}-grok-frontier-base");
+            presets.create(
+                &grok_frontier_base_name,
+                repo.checkout.clone(),
+                AgentBackend::Grok(GrokAgentPolicy::inspect(&grok_exe, frontier_grok_model)?),
+                req.allowed_files.clone(),
+                req.verification_files.clone(),
+                req.verifier_executable.clone(),
+                req.verifier_args.clone(),
+                gen_timeout,
+                verif_timeout,
+                idle_timeout,
+                &req.by,
+            )?;
+            let grok_frontier_name = format!("{base_name}-grok-frontier-implementer");
+            presets.bind_agentlet(
+                &grok_frontier_base_name,
+                &grok_frontier_name,
+                standard_implementer_definition(),
+                &req.by,
+            )?;
+            presets.set_routing_policy(
+                &grok_frontier_name,
+                Some(ModelTier::Frontier),
+                Vec::new(),
+            )?;
+            worker_pairs.push((
+                grok_frontier_name,
+                "Implement complex architectural or escalated repair changes using Grok Build's default model"
+                    .into(),
+            ));
+
+            // The reviewer belongs to Grok unless Cursor or Codex already provide one.
+            if !use_cursor && !use_codex {
+                let rev_preset_name = format!("{base_name}-reviewer");
+                presets.bind_agentlet(
+                    &grok_base_name,
                     &rev_preset_name,
                     standard_reviewer_definition(),
                     &req.by,

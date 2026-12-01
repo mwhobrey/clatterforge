@@ -400,6 +400,42 @@ impl Report {
     }
 }
 
+/// `grok --output-format json` prints one pretty-printed document. A headless run that was
+/// refused a permission still exits 0 and says so only in `stopReason` ("cancelled"), so the
+/// stop reason is the success signal, never the exit code.
+fn grok_report(bytes: &[u8], stderr_path: &Path) -> Result<Report> {
+    let doc: Value =
+        serde_json::from_slice(bytes).context("agentlet Grok output is not one JSON document")?;
+    let stop = doc["stopReason"].as_str().unwrap_or("");
+    if stop != "end_turn" {
+        let note = fs::read(stderr_path)
+            .ok()
+            .map(|raw| {
+                String::from_utf8_lossy(&raw)
+                    .trim()
+                    .chars()
+                    .take(400)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .map_or_else(String::new, |s| format!(" (stderr: {s})"));
+        anyhow::bail!("agentlet Grok run did not complete (stopReason={stop}){note}");
+    }
+    let answer = doc["text"]
+        .as_str()
+        .context("missing final agentlet Grok text")?;
+    ensure!(
+        !answer.trim().is_empty(),
+        "agentlet CLI returned an empty response"
+    );
+    let value = crate::orchestration::extract_single_json_object(answer)?;
+    ensure!(
+        answer.trim_end().ends_with(value),
+        "agentlet report is not the final CLI content"
+    );
+    Report::parse(value)
+}
+
 pub fn report_from_receipt(backend: &AgentBackend, receipt: &ProcessReceipt) -> Result<Report> {
     ensure!(
         receipt.outcome == "succeeded" && receipt.exit_code == Some(0) && receipt.tree_terminated,
@@ -425,6 +461,9 @@ pub fn report_from_receipt(backend: &AgentBackend, receipt: &ProcessReceipt) -> 
             observer.finish().completed(),
             "agentlet Codex protocol did not complete"
         );
+    }
+    if matches!(backend, AgentBackend::Grok(_)) {
+        return grok_report(&bytes, &receipt.stderr.artifact.path);
     }
     let mut answer = None;
     let mut terminal = false;
@@ -468,6 +507,7 @@ pub fn report_from_receipt(backend: &AgentBackend, receipt: &ProcessReceipt) -> 
                     terminal = true;
                 }
             }
+            AgentBackend::Grok(_) => anyhow::bail!("Grok output is parsed as one document"),
             AgentBackend::Agy(_) => {
                 if event["event"] == "error" {
                     let msg = event["error"]["message"]
@@ -963,6 +1003,50 @@ mod tests {
             denied_err.contains("RunCommand"),
             "expected RunCommand diagnostic, got: {denied_err}"
         );
+    }
+
+    #[test]
+    fn grok_json_receipt_parses_pretty_printed_document_and_trusts_stop_reason_not_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir
+            .path()
+            .join(format!("grok{}", std::env::consts::EXE_SUFFIX));
+        write_fake_executable(&fake);
+        let grok = AgentBackend::Grok(crate::agents::GrokAgentPolicy {
+            executable: Executable::new(&fake).unwrap(),
+            version: "grok 1.0.97".into(),
+            model: "grok-4.7".into(),
+        });
+        // The real CLI pretty-prints one document across many lines.
+        let ok = serde_json::to_string_pretty(&serde_json::json!({
+            "text": format!("Checked scope.\n{}", report()),
+            "stopReason": "end_turn",
+            "sessionId": "s-1",
+            "usage": {"input_tokens": 100, "output_tokens": 20}
+        }))
+        .unwrap();
+        assert!(report_from_receipt(&grok, &receipt(dir.path(), &ok)).is_ok());
+
+        // A write refused in a headless run exits 0 and says so only in `stopReason`.
+        let refused = serde_json::to_string_pretty(&serde_json::json!({
+            "text": report(),
+            "stopReason": "cancelled",
+        }))
+        .unwrap();
+        let err = report_from_receipt(&grok, &receipt(dir.path(), &refused))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cancelled"), "got: {err}");
+
+        for bad in [
+            serde_json::json!({"stopReason": "end_turn"}).to_string(),
+            serde_json::json!({"text": "  ", "stopReason": "end_turn"}).to_string(),
+            serde_json::json!({"text": format!("{} trailing", report()), "stopReason": "end_turn"})
+                .to_string(),
+            "not json".to_string(),
+        ] {
+            assert!(report_from_receipt(&grok, &receipt(dir.path(), &bad)).is_err());
+        }
     }
 
     #[test]
