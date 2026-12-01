@@ -777,6 +777,10 @@ impl GrokAgentPolicy {
                 "Edit".into(),
                 "--deny".into(),
                 "Bash".into(),
+                // A deny wins over any allow rule from the user's own Grok configuration or a
+                // remembered grant, so an MCP tool cannot run outside the edit-only policy.
+                "--deny".into(),
+                "MCPTool".into(),
                 "--sandbox".into(),
                 "disabled".into(),
                 "--no-memory".into(),
@@ -3770,7 +3774,13 @@ mod tests {
         assert_eq!(value("-p").as_deref(), Some("do it"));
         assert_eq!(value("--model").as_deref(), Some("grok-4.7"));
         assert_eq!(value("--allow").as_deref(), Some("Edit"));
-        assert_eq!(value("--deny").as_deref(), Some("Bash"));
+        let denies: Vec<&str> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| *a == "--deny")
+            .filter_map(|(i, _)| args.get(i + 1).map(String::as_str))
+            .collect();
+        assert_eq!(denies, ["Bash", "MCPTool"]);
         assert_eq!(value("--sandbox").as_deref(), Some("disabled"));
         assert_eq!(value("--cwd").unwrap(), ws.to_string_lossy());
         for forbidden in [
