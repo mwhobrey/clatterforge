@@ -269,6 +269,16 @@ impl AgentPreset {
             learned + complexity_affinity + pinned_bonus
         };
 
+        // Grok model names carry no capability signal, so its tiers are positional and fixed in
+        // the pinned model when the preset is created. Keep it whenever the catalog lists it.
+        if target == "grok"
+            && let Some(pinned) = candidates
+                .iter()
+                .find(|m| m.eq_ignore_ascii_case(pinned_default))
+        {
+            return pinned.clone();
+        }
+
         let exact_matches: Vec<&String> = candidates
             .iter()
             .filter(|m| ModelTier::infer(target, m) == target_tier)
