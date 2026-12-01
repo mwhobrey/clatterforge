@@ -52,6 +52,22 @@ pub fn probe_all_providers_with_options(
     endpoint: Option<&str>,
     refresh_cache: bool,
 ) -> ProviderReport {
+    probe_all_providers_in(
+        state_root,
+        endpoint,
+        refresh_cache,
+        &crate::onboard::DiscoveryEnv::from_process(),
+    )
+}
+
+/// Same as `probe_all_providers_with_options`, but locates every provider CLI and its sign-in
+/// files through `env`, so a test can probe against fake or empty directories only.
+pub fn probe_all_providers_in(
+    state_root: &Path,
+    endpoint: Option<&str>,
+    refresh_cache: bool,
+    env: &crate::onboard::DiscoveryEnv,
+) -> ProviderReport {
     if refresh_cache {
         crate::agents::clear_cursor_model_cache();
         crate::agents::clear_agy_model_cache();
@@ -59,11 +75,11 @@ pub fn probe_all_providers_with_options(
     }
     let providers = vec![
         probe_ollama_provider(endpoint),
-        probe_grok_provider(),
-        probe_cursor_provider(),
-        probe_codex_provider(),
-        probe_agy_provider(),
-        probe_claude_provider(),
+        probe_grok_provider(env),
+        probe_cursor_provider(env),
+        probe_codex_provider(env),
+        probe_agy_provider(env),
+        probe_claude_provider(env),
     ];
 
     let token_summary = collect_token_telemetry(state_root);
@@ -151,9 +167,9 @@ fn probe_text(executable: &Path, args: &[&str]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-pub fn probe_cursor_provider() -> ProviderStatusItem {
-    let cursor_bin = crate::onboard::find_binary_on_path("cursor-agent");
-    let cursor_pair = crate::onboard::find_cursor_agent();
+pub fn probe_cursor_provider(env: &crate::onboard::DiscoveryEnv) -> ProviderStatusItem {
+    let cursor_bin = crate::onboard::find_binary_in("cursor-agent", env);
+    let cursor_pair = crate::onboard::find_cursor_agent_in(env);
     if cursor_bin.is_none() && cursor_pair.is_none() {
         return ProviderStatusItem {
             id: "cursor".into(),
@@ -251,9 +267,9 @@ pub fn probe_cursor_provider() -> ProviderStatusItem {
     }
 }
 
-pub fn probe_codex_provider() -> ProviderStatusItem {
-    let codex_bin = crate::onboard::find_binary_on_path("codex");
-    let codex_pair = crate::onboard::find_codex();
+pub fn probe_codex_provider(env: &crate::onboard::DiscoveryEnv) -> ProviderStatusItem {
+    let codex_bin = crate::onboard::find_binary_in("codex", env);
+    let codex_pair = crate::onboard::find_codex_in(env);
     if codex_bin.is_none() && codex_pair.is_none() {
         return ProviderStatusItem {
             id: "codex".into(),
@@ -281,9 +297,7 @@ pub fn probe_codex_provider() -> ProviderStatusItem {
     // Inspect ~/.codex/auth.json for mode
     let mut auth_mode = None;
     let mut has_tokens = false;
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(std::path::PathBuf::from);
+    let home = env.user_profile.clone().or_else(|| env.home.clone());
 
     let mut live_models = Vec::new();
     if let Some(h) = home {
@@ -354,8 +368,8 @@ pub fn probe_codex_provider() -> ProviderStatusItem {
     }
 }
 
-pub fn probe_agy_provider() -> ProviderStatusItem {
-    let agy_bin = crate::onboard::find_agy();
+pub fn probe_agy_provider(env: &crate::onboard::DiscoveryEnv) -> ProviderStatusItem {
+    let agy_bin = crate::onboard::find_agy_in(env);
     let Some(agy_bin) = agy_bin else {
         return ProviderStatusItem {
             id: "agy".into(),
@@ -408,8 +422,8 @@ pub fn probe_agy_provider() -> ProviderStatusItem {
     }
 }
 
-pub fn probe_grok_provider() -> ProviderStatusItem {
-    let Some(grok_bin) = crate::onboard::find_grok() else {
+pub fn probe_grok_provider(env: &crate::onboard::DiscoveryEnv) -> ProviderStatusItem {
+    let Some(grok_bin) = crate::onboard::find_grok_in(env) else {
         return ProviderStatusItem {
             id: "grok".into(),
             name: "Grok Build".into(),
@@ -459,8 +473,8 @@ pub fn probe_grok_provider() -> ProviderStatusItem {
     }
 }
 
-pub fn probe_claude_provider() -> ProviderStatusItem {
-    let claude_bin = crate::onboard::find_binary_on_path("claude");
+pub fn probe_claude_provider(env: &crate::onboard::DiscoveryEnv) -> ProviderStatusItem {
+    let claude_bin = crate::onboard::find_binary_in("claude", env);
     let Some(claude_bin) = claude_bin else {
         return ProviderStatusItem {
             id: "claude".into(),
@@ -702,8 +716,21 @@ mod tests {
     #[test]
     fn test_probe_all_providers_does_not_panic() {
         let temp = tempfile::tempdir().unwrap();
-        let report = probe_all_providers(temp.path(), None);
+        let report = probe_all_providers_in(
+            temp.path(),
+            Some("http://127.0.0.1:1"),
+            true,
+            &crate::onboard::DiscoveryEnv::default(),
+        );
         assert_eq!(report.providers.len(), 6);
+        assert!(
+            report
+                .providers
+                .iter()
+                .filter(|p| p.id != "ollama")
+                .all(|p| !p.available),
+            "an empty discovery environment must find no provider CLI"
+        );
         assert!(report.providers.iter().any(|p| p.id == "ollama"));
         assert!(report.providers.iter().any(|p| p.id == "cursor"));
         assert!(report.providers.iter().any(|p| p.id == "codex"));
