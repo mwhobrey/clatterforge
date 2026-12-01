@@ -2,14 +2,14 @@
 
 Clatterforge does not include any provider account. You install each coding CLI yourself and sign in to it, so that provider's terms apply to you, and so does the cost. This page records what the maintainers checked, when, and what is still uncertain. It is not legal advice, and providers change their terms. Read the sources yourself before relying on any of this.
 
-Antigravity was last read in full on **November 30, 2026**. The Cursor, Codex and Claude findings come from an audit in October 2026 and have not been re-read since. Most provider pages carry no date, so a change can be missed until the next review.
+Antigravity, Codex and Claude were last read on **November 30, 2026**. **Cursor could not be re-read that day**: its documentation address now redirects to another site (see below), so its finding still rests on the October 2026 audit. Most provider pages carry no date, so a change can be missed until the next review.
 
 ## Summary
 
 | Provider | Supported | Sign-in today | Status |
 |---|---|---|---|
-| Cursor CLI | Yes | The CLI's own stored sign-in | Cursor's docs describe print mode for scripts, CI and automation. No restriction found (October 2026). |
-| OpenAI Codex CLI | Yes | Sign-in in a Codex home that the preset pins | OpenAI's docs describe `codex exec` for scripts, scheduled jobs and CI, and API keys for CI (October 2026). |
+| Cursor CLI | Yes | The CLI's own stored sign-in | October 2026: Cursor's docs described print mode for scripts, CI and automation, with no restriction found. Not re-read on November 30, 2026: the documentation address now redirects elsewhere. Unconfirmed. |
+| OpenAI Codex CLI | Yes | Sign-in in a Codex home that the preset pins | OpenAI's docs describe `codex exec` for scripts, scheduled jobs and CI, and call API keys the right default for automation. ChatGPT sign-in in automation is described as an advanced option for trusted runners, not for public repositories (November 30, 2026). |
 | Google Antigravity CLI (`agy`) | Yes | The CLI's own stored sign-in | Used as Google documents headless mode. One clause in Google's terms is unclear about third-party tools, and suspensions are reported. Monitored (November 30, 2026). |
 | Claude Code | No | none | Anthropic steers products built on Claude to API-key authentication. That route is not built yet; tracked in [#67](../../../issues/67). |
 | Local models (Ollama) | Yes | none, no account | Model licenses are separate and are yours to read. |
@@ -23,7 +23,9 @@ Antigravity was last read in full on **November 30, 2026**. The Cursor, Codex an
 
 ## Cursor and Codex
 
-Both providers document their CLIs for non-interactive use. Cursor's documentation describes print mode for scripts, CI pipelines and automation; OpenAI's describes `codex exec` for pre-merge checks, scheduled jobs and pipelines, with an API key as the usual way to authenticate in CI. No restriction on automated use was found for either in October 2026. Sources: [Cursor CLI overview](https://cursor.com/docs/cli/overview), [Codex non-interactive mode](https://developers.openai.com/codex/noninteractive). Re-read both at the next review.
+**Codex.** Read on November 30, 2026 (the page has moved to `learn.chatgpt.com/docs/non-interactive-mode`). It documents `codex exec` for pre-merge checks, scheduled jobs and pipelines. It calls an API key the right default for automation and describes ChatGPT-managed sign-in as an advanced option for trusted runners that is not meant for public or open-source repositories, with the saved sign-in file to be treated like a password. It states no terms-of-service limit on automated use, and it does not say whether subscription sign-in is allowed in automation beyond those conditions. The page also says `--full-auto` is no longer supported; Clatterforge does not pass it.
+
+**Cursor.** In October 2026 Cursor's documentation described print mode for scripts, CI pipelines and automation, and no restriction on automated use was found. On November 30, 2026 `cursor.com/docs` (including the CLI pages) permanently redirected to `docs.grok.com`, a documentation site for a different command-line tool that does not mention Cursor. We could not tell from that whether Cursor's documentation moved, was renamed or was withdrawn, so **we could not re-read Cursor's CLI documentation or terms and the October finding is unconfirmed**. Check Cursor's current terms yourself before relying on the Cursor backend, and treat a change in what that address serves as a reason to re-review. Sources: [Cursor CLI overview](https://cursor.com/docs/cli/overview) (redirects), [Codex non-interactive mode](https://developers.openai.com/codex/noninteractive) (redirects).
 
 ## Google Antigravity (`agy`)
 
@@ -43,7 +45,7 @@ Sources: [Antigravity terms](https://antigravity.google/terms), [headless mode](
 
 ## Claude Code
 
-Not supported, deliberately. Anthropic's documentation lets an end user sign in to the unmodified Claude Code binary with their own subscription, within its product conditions, and tells developers building products or services on Claude to use API-key authentication. Clatterforge would be a tool that drives that binary on a user's behalf, which is the case the documentation steers toward an API key, and that is why we do not support it. Anthropic's consumer terms are also reported to restrict automated access except through an API key; that wording was read through a secondary source, so treat it with less confidence. The Claude CLI has a strict API-key mode, so a permitted route exists, but building it means handling a new credential and a metered cost. That work is tracked in [#67](../../../issues/67), together with API-key modes for the other providers. Source: [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance).
+Not supported, deliberately. Anthropic's documentation lets an end user sign in to the unmodified Claude Code binary with their own subscription, within its product conditions, and tells developers building products or services on Claude to use API-key authentication. Clatterforge would be a tool that drives that binary on a user's behalf, which is the case the documentation steers toward an API key, and that is why we do not support it. Anthropic's consumer terms are also reported to restrict automated access except through an API key; that wording was read through a secondary source, so treat it with less confidence. The Claude CLI has a strict API-key mode, so a permitted route exists, but building it means handling a new credential and a metered cost. That work is tracked in [#67](../../../issues/67), together with API-key modes for the other providers. Re-read on November 30, 2026 with no change to the conclusion: the page also says products may not offer Claude.ai login, route requests through subscription credentials on their users' behalf, or collect or intermediate those credentials, and that the binary must not be modified. Source: [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance).
 
 ## Recommendations
 
@@ -56,5 +58,8 @@ Not supported, deliberately. Anthropic's documentation lets an end user sign in 
 
 | Date | Reviewed | Result |
 |---|---|---|
+| November 30, 2026 (release 0.1.3) | Antigravity terms, headless, install and plans pages, read again | No change to the terms or headless documentation. The plans page says free and Plus access to Gemini 3.8 Flash ends on this date; AGY kept as is with the notice above; monitored |
+| November 30, 2026 (release 0.1.3) | Codex non-interactive page and Claude Code legal page | Codex: automation documented, API key preferred, no terms limit stated. Claude: unchanged; not supported until the API-key route exists |
+| November 30, 2026 (release 0.1.3) | Cursor CLI documentation | Could not be read: the documentation address redirects to a different site that does not mention Cursor. Finding unconfirmed; re-review next release |
 | November 30, 2026 | Antigravity terms, headless, install and plans pages | AGY kept as is with the notice above; monitored |
 | October 2026 | Cursor, Codex and Claude documentation | Cursor and Codex permitted; Claude subscription sign-in is for the end user's own use of the unmodified binary, API keys for products; not supported until the API-key route exists |
