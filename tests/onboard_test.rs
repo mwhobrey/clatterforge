@@ -215,6 +215,137 @@ fn hermetic_cursor_env() -> &'static (TempDir, DiscoveryEnv, PathBuf) {
     })
 }
 
+/// Same hermetic machine as `hermetic_cursor_env`, plus a Grok Build CLI.
+fn hermetic_grok_env() -> &'static (TempDir, DiscoveryEnv, PathBuf) {
+    static ENV: OnceLock<(TempDir, DiscoveryEnv, PathBuf)> = OnceLock::new();
+    ENV.get_or_init(|| {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = |name: &str| {
+            if cfg!(windows) {
+                format!("{name}.exe")
+            } else {
+                name.to_string()
+            }
+        };
+        let node_path = temp.path().join(exe("node"));
+        assert!(
+            std::process::Command::new("rustc")
+                .args(["tests/fixtures/fake_cursor_agent.rs", "-o"])
+                .arg(&node_path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("rustc")
+                .args(["tests/fixtures/fake_grok.rs", "-o"])
+                .arg(temp.path().join(exe("grok")))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let verifier_path = temp.path().join(exe("cargo"));
+        fs::copy(&node_path, &verifier_path).unwrap();
+        let versions = temp
+            .path()
+            .join("cursor-agent")
+            .join("versions")
+            .join("2026.1.0");
+        fs::create_dir_all(&versions).unwrap();
+        fs::write(versions.join("index.js"), "// hermetic fixture").unwrap();
+        let env = DiscoveryEnv::isolated(temp.path());
+        (temp, env, verifier_path)
+    })
+}
+
+fn onboard_request(
+    repo: &std::path::Path,
+    verifier: &std::path::Path,
+    workers: &[&str],
+) -> OnboardRequest {
+    OnboardRequest {
+        profile_name: "grok-profile".into(),
+        repository_path: repo.to_path_buf(),
+        model: "builtin:router-v1".into(),
+        model_digest: None,
+        endpoint: None,
+        verifier_executable: verifier.to_path_buf(),
+        verifier_args: vec!["test".into(), "--locked".into()],
+        verification_files: vec!["Cargo.toml".into()],
+        allowed_files: vec!["src/lib.rs".into()],
+        workers: workers.iter().map(|w| w.to_string()).collect(),
+        allow_test_edits: false,
+        low_spec: false,
+        by: "grok-operator".into(),
+    }
+}
+
+#[test]
+fn grok_is_preferred_and_cursor_agent_is_only_the_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_fixture_repo(&dir);
+
+    // Both installed, no explicit worker: Grok takes the slot, cursor-agent is not configured.
+    let (_, env, verifier) = hermetic_grok_env();
+    let state = dir.path().join("state-grok");
+    fs::create_dir_all(&state).unwrap();
+    let profile = execute_onboard_in(&state, onboard_request(&repo, verifier, &[]), env)
+        .expect("onboard with grok installed");
+    assert!(!profile.workers.is_empty());
+    for w in &profile.workers {
+        assert_eq!(w.preset.backend.target(), "grok", "{}", w.preset.name);
+        assert_eq!(
+            w.preset.backend.version(),
+            "grok 1.0.97-fake (000000000000) [stable]"
+        );
+    }
+    // Positional ladder from the live list: default model is frontier, next is standard.
+    let model_for = |tier| {
+        profile
+            .workers
+            .iter()
+            .find(|w| w.preset.effective_tier() == tier)
+            .map(|w| w.preset.backend.model().to_string())
+    };
+    assert_eq!(
+        model_for(clatterforge::agents::ModelTier::Fast).as_deref(),
+        Some("grok-4.7-build-fast")
+    );
+    assert_eq!(
+        model_for(clatterforge::agents::ModelTier::Standard).as_deref(),
+        Some("grok-4.6")
+    );
+    assert_eq!(
+        model_for(clatterforge::agents::ModelTier::Frontier).as_deref(),
+        Some("grok-4.7")
+    );
+
+    // Asking for cursor explicitly still configures cursor-agent next to nothing else.
+    let state = dir.path().join("state-explicit-cursor");
+    fs::create_dir_all(&state).unwrap();
+    let profile = execute_onboard_in(&state, onboard_request(&repo, verifier, &["cursor"]), env)
+        .expect("explicit cursor worker");
+    for w in &profile.workers {
+        assert_eq!(w.preset.backend.target(), "cursor-agent");
+    }
+
+    // No grok on the machine: the same request falls back to cursor-agent.
+    let (_, cursor_env, cursor_verifier) = hermetic_cursor_env();
+    assert!(clatterforge::onboard::find_grok_in(cursor_env).is_none());
+    let state = dir.path().join("state-fallback");
+    fs::create_dir_all(&state).unwrap();
+    let profile = execute_onboard_in(
+        &state,
+        onboard_request(&repo, cursor_verifier, &[]),
+        cursor_env,
+    )
+    .expect("onboard falls back to cursor-agent");
+    assert!(!profile.workers.is_empty());
+    for w in &profile.workers {
+        assert_eq!(w.preset.backend.target(), "cursor-agent");
+    }
+}
+
 #[test]
 fn test_probe_environment_clean_repo() {
     let dir = tempfile::tempdir().unwrap();
@@ -332,6 +463,14 @@ fn test_execute_onboard_end_to_end() {
                 assert_ne!(
                     p.model, "test-model:latest",
                     "AGY CLI must not be configured with an Ollama model tag"
+                );
+                assert!(!p.model.trim().is_empty());
+                assert!(preset.allowed_models.is_empty());
+            }
+            clatterforge::agents::AgentBackend::Grok(p) => {
+                assert_ne!(
+                    p.model, "test-model:latest",
+                    "Grok CLI must not be configured with an Ollama model tag"
                 );
                 assert!(!p.model.trim().is_empty());
                 assert!(preset.allowed_models.is_empty());
@@ -569,8 +708,9 @@ fn test_provider_status_probe_report() {
         true,
     );
     assert!(report.probed_at_ms > 0);
-    assert_eq!(report.providers.len(), 5);
+    assert_eq!(report.providers.len(), 6);
     assert!(report.providers.iter().any(|p| p.id == "agy"));
+    assert!(report.providers.iter().any(|p| p.id == "grok"));
     for p in &report.providers {
         assert!(!p.name.is_empty());
         assert!(!p.quota_type.is_empty());
