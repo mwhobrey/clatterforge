@@ -344,6 +344,33 @@ fn grok_is_preferred_and_cursor_agent_is_only_the_fallback() {
     for w in &profile.workers {
         assert_eq!(w.preset.backend.target(), "cursor-agent");
     }
+
+    // A `grok` that cannot be inspected must not take the slot from a working cursor-agent.
+    let broken = dir.path().join("broken-grok");
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(
+        broken.join(format!("grok{}", std::env::consts::EXE_SUFFIX)),
+        "not a program",
+    )
+    .unwrap();
+    let mut broken_env = cursor_env.clone();
+    let mut paths = vec![broken.clone()];
+    paths.extend(std::env::split_paths(
+        broken_env.path.as_ref().expect("hermetic PATH"),
+    ));
+    broken_env.path = Some(std::env::join_paths(paths).unwrap());
+    assert!(clatterforge::onboard::find_grok_in(&broken_env).is_some());
+    let state = dir.path().join("state-broken-grok");
+    fs::create_dir_all(&state).unwrap();
+    let profile = execute_onboard_in(
+        &state,
+        onboard_request(&repo, cursor_verifier, &[]),
+        &broken_env,
+    )
+    .expect("a broken grok falls back to cursor-agent");
+    for w in &profile.workers {
+        assert_eq!(w.preset.backend.target(), "cursor-agent");
+    }
 }
 
 #[test]
@@ -702,10 +729,11 @@ fn test_preset_routing_policy_trims_deduplicates_and_enforces_strict_allowlist()
 #[test]
 fn test_provider_status_probe_report() {
     let dir = tempfile::tempdir().unwrap();
-    let report = clatterforge::provider_status::probe_all_providers_with_options(
+    let report = clatterforge::provider_status::probe_all_providers_in(
         dir.path(),
         Some("http://127.0.0.1:1"),
         true,
+        &DiscoveryEnv::default(),
     );
     assert!(report.probed_at_ms > 0);
     assert_eq!(report.providers.len(), 6);

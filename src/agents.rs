@@ -3232,6 +3232,19 @@ impl Agents {
                 ),
             );
         }
+        if task.assignment.spec.agentlet.is_none()
+            && matches!(task.assignment.backend, AgentBackend::Grok(_))
+            && let Err(error) = crate::agentlet::require_grok_completion(&receipt)
+        {
+            // A refused write exits 0 with stopReason "cancelled"; without this a passing
+            // verifier would send an unfinished run to review.
+            self.retain_partial_patch(id)?;
+            return self.finish(
+                id,
+                AgentStatus::NeedsWork,
+                Some(format!("{error:#}; no automatic replay")),
+            );
+        }
         if task.assignment.spec.agentlet.is_some() {
             match crate::agentlet::report_from_receipt(&task.assignment.backend, &receipt) {
                 Ok(report) => {
