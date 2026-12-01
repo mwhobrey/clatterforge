@@ -26,7 +26,13 @@ fn main() {
             let allows_edit = args
                 .windows(2)
                 .any(|pair| pair[0] == "--allow" && pair[1] == "Edit");
-            let (stop, text) = if allows_edit {
+            let refuse = flag(&args, "-p").is_some_and(|prompt| prompt.contains("REFUSE"));
+            // "REFUSE" does the edit but still reports "cancelled", so a verifier that would pass
+            // cannot be what stops the run: only the completion check can.
+            if allows_edit && refuse {
+                fs::write(format!("{cwd}/src/result.txt"), "fixed by fake grok").unwrap();
+            }
+            let (stop, text) = if allows_edit && !refuse {
                 fs::write(format!("{cwd}/src/result.txt"), "fixed by fake grok").unwrap();
                 ("end_turn", "done")
             } else {

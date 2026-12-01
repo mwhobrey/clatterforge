@@ -54,12 +54,16 @@ fn verifier() -> &'static Path {
 }
 
 fn fixture_repo(root: &Path) -> PathBuf {
+    fixture_repo_expecting(root, "fixed by fake cursor-agent")
+}
+
+fn fixture_repo_expecting(root: &Path, verified: &str) -> PathBuf {
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("src")).unwrap();
     fs::write(repo.join("README.md"), "fixture\n").unwrap();
     fs::write(repo.join("AGENTS.md"), "fixture\n").unwrap();
     fs::write(repo.join("src/result.txt"), "wrong").unwrap();
-    fs::write(repo.join("verification.txt"), "fixed by fake cursor-agent").unwrap();
+    fs::write(repo.join("verification.txt"), verified).unwrap();
     git(&repo, &["init", "-b", "main"]).unwrap();
     git(&repo, &["config", "core.autocrlf", "false"]).unwrap();
     git(&repo, &["add", "."]).unwrap();
@@ -1979,4 +1983,72 @@ fn concurrent_codex_coding_run_dispatch_admits_exactly_one_execution() {
         .reservations()
         .unwrap();
     assert!(leases.is_empty(), "{leases:?}");
+}
+
+fn fake_grok() -> &'static Path {
+    static FIXTURE: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
+    &FIXTURE
+        .get_or_init(|| {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("grok.exe");
+            assert!(
+                Command::new("rustc")
+                    .args(["tests/fixtures/fake_grok.rs", "-o"])
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            (temp, path)
+        })
+        .1
+}
+fn grok_policy() -> AgentBackend {
+    AgentBackend::Grok(
+        clatterforge::agents::GrokAgentPolicy::inspect(fake_grok(), "grok-4.7".into()).unwrap(),
+    )
+}
+fn grok_spec(repo: &Path, objective: &str) -> AgentSpec {
+    AgentSpec {
+        target: "grok".into(),
+        model: "grok-4.7".into(),
+        ..spec(repo, objective)
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_grok_task_runs_the_exact_policy_command_and_reaches_review_only_on_end_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture_repo_expecting(dir.path(), "fixed by fake grok");
+    let mut agents = Agents::open(&dir.path().join("state")).unwrap();
+
+    let task = agents
+        .create(grok_spec(&repo, "fix the result"), grok_policy())
+        .unwrap();
+    let digest = task.assignment.digest().unwrap();
+    let approved = agents
+        .approve(&task.id, task.revision, &digest, "fixture reviewer")
+        .unwrap();
+    let done = agents.run(&approved.id, approved.revision).unwrap();
+    assert_eq!(done.status, AgentStatus::AwaitingReview, "{done:?}");
+    assert!(done.patch.is_some());
+    assert_eq!(
+        fs::read_to_string(repo.join("src/result.txt")).unwrap(),
+        "wrong",
+        "the agent edits only its isolated worktree"
+    );
+
+    // A refused write exits 0 with stopReason "cancelled": it must not reach review even
+    // though the verifier would otherwise be satisfied.
+    let task = agents
+        .create(grok_spec(&repo, "REFUSE this one"), grok_policy())
+        .unwrap();
+    let digest = task.assignment.digest().unwrap();
+    let approved = agents
+        .approve(&task.id, task.revision, &digest, "fixture reviewer")
+        .unwrap();
+    let refused = agents.run(&approved.id, approved.revision).unwrap();
+    assert_eq!(refused.status, AgentStatus::NeedsWork, "{refused:?}");
+    assert!(format!("{refused:?}").contains("cancelled"), "{refused:?}");
 }
