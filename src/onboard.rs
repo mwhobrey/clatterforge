@@ -2327,6 +2327,11 @@ mod tests {
         std::fs::write(wrapper_dir.join("grok.cmd"), "").unwrap();
         let native = native_dir.join(format!("grok{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&native, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let env = DiscoveryEnv {
             path: Some(std::env::join_paths([&wrapper_dir, &native_dir]).unwrap()),
             ..DiscoveryEnv::default()
