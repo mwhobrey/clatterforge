@@ -348,11 +348,13 @@ fn grok_is_preferred_and_cursor_agent_is_only_the_fallback() {
     // A `grok` that cannot be inspected must not take the slot from a working cursor-agent.
     let broken = dir.path().join("broken-grok");
     fs::create_dir_all(&broken).unwrap();
-    fs::write(
-        broken.join(format!("grok{}", std::env::consts::EXE_SUFFIX)),
-        "not a program",
-    )
-    .unwrap();
+    let broken_grok = broken.join(format!("grok{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&broken_grok, "not a program").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&broken_grok, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let mut broken_env = cursor_env.clone();
     let mut paths = vec![broken.clone()];
     paths.extend(std::env::split_paths(
