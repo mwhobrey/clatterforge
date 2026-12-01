@@ -440,6 +440,26 @@ pub fn probe_grok_provider(env: &crate::onboard::DiscoveryEnv) -> ProviderStatus
         };
     };
     let version = probe_text(&grok_bin, &["--version"]);
+    if version.is_none() {
+        // The file exists but will not run, so a sign-in would not help.
+        return ProviderStatusItem {
+            id: "grok".into(),
+            name: "Grok Build".into(),
+            available: false,
+            authenticated: false,
+            dispatchable: true,
+            user_email: None,
+            tier: None,
+            version: None,
+            details: format!(
+                "Found {} but `grok --version` failed; reinstall or fix the file",
+                grok_bin.display()
+            ),
+            quota_type: "provider_managed".into(),
+            reset_description: None,
+            models: Vec::new(),
+        };
+    }
     let live_models = crate::agents::discover_grok_models(&grok_bin);
     let authenticated = !live_models.is_empty();
     let details = if authenticated {

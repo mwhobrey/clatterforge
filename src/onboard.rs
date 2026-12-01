@@ -319,6 +319,21 @@ pub fn find_agy_in(env: &DiscoveryEnv) -> Option<PathBuf> {
     })
 }
 
+/// A file the OS could launch: on Unix it needs an execute bit, so a stray non-executable
+/// `grok` early on PATH does not hide a real one later.
+fn is_runnable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 pub fn find_grok() -> Option<PathBuf> {
     find_grok_in(&DiscoveryEnv::from_process())
 }
@@ -332,7 +347,7 @@ pub fn find_grok_in(env: &DiscoveryEnv) -> Option<PathBuf> {
     let on_path = env.path.as_ref().and_then(|path_var| {
         std::env::split_paths(path_var)
             .map(|dir| dir.join(&bin_name))
-            .find(|candidate| candidate.is_file())
+            .find(|candidate| is_runnable_file(candidate))
     });
     on_path.or_else(|| {
         for base in [env.user_profile.as_ref(), env.home.as_ref()]
@@ -340,7 +355,7 @@ pub fn find_grok_in(env: &DiscoveryEnv) -> Option<PathBuf> {
             .flatten()
         {
             let candidate = base.join(".grok").join("bin").join(&bin_name);
-            if candidate.is_file() {
+            if is_runnable_file(&candidate) {
                 return Some(candidate);
             }
         }
