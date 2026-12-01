@@ -326,8 +326,15 @@ pub fn find_grok() -> Option<PathBuf> {
 /// The Grok Build CLI: `grok` on PATH, else the installer's own `~/.grok/bin` location (the
 /// installer does not always put it on the PATH of an already-running process).
 pub fn find_grok_in(env: &DiscoveryEnv) -> Option<PathBuf> {
-    find_binary_in("grok", env).or_else(|| {
-        let bin_name = format!("grok{}", std::env::consts::EXE_SUFFIX);
+    let bin_name = format!("grok{}", std::env::consts::EXE_SUFFIX);
+    // Only the native binary counts: a `grok.cmd` wrapper earlier on PATH must not shadow it,
+    // because the pinned executable has to be a real `.exe` on Windows.
+    let on_path = env.path.as_ref().and_then(|path_var| {
+        std::env::split_paths(path_var)
+            .map(|dir| dir.join(&bin_name))
+            .find(|candidate| candidate.is_file())
+    });
+    on_path.or_else(|| {
         for base in [env.user_profile.as_ref(), env.home.as_ref()]
             .into_iter()
             .flatten()
@@ -2289,6 +2296,23 @@ pub fn execute_onboard_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_grok_skips_a_cmd_wrapper_that_shadows_the_native_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let wrapper_dir = root.path().join("wrapper");
+        let native_dir = root.path().join("native");
+        std::fs::create_dir_all(&wrapper_dir).unwrap();
+        std::fs::create_dir_all(&native_dir).unwrap();
+        std::fs::write(wrapper_dir.join("grok.cmd"), "").unwrap();
+        let native = native_dir.join(format!("grok{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&native, "").unwrap();
+        let env = DiscoveryEnv {
+            path: Some(std::env::join_paths([&wrapper_dir, &native_dir]).unwrap()),
+            ..DiscoveryEnv::default()
+        };
+        assert_eq!(find_grok_in(&env), Some(native));
+    }
 
     #[test]
     fn version_keys_order_numerically() {
