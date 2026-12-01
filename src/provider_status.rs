@@ -460,7 +460,9 @@ pub fn probe_grok_provider(env: &crate::onboard::DiscoveryEnv) -> ProviderStatus
             models: Vec::new(),
         };
     }
-    let live_models = crate::agents::discover_grok_models(&grok_bin);
+    let catalog = crate::agents::discover_grok_models_checked(&grok_bin);
+    let probe_failed = catalog.is_none();
+    let live_models = catalog.unwrap_or_default();
     let authenticated = !live_models.is_empty();
     let details = if authenticated {
         format!(
@@ -468,8 +470,10 @@ pub fn probe_grok_provider(env: &crate::onboard::DiscoveryEnv) -> ProviderStatus
             version.as_deref().unwrap_or("unknown"),
             live_models.len()
         )
+    } else if probe_failed {
+        "Installed · `grok models` failed, so sign-in could not be verified".into()
     } else {
-        "Installed · Run 'grok login' to sign in".into()
+        "Installed · No models listed; run 'grok login' if you are signed out".into()
     };
     ProviderStatusItem {
         id: "grok".into(),

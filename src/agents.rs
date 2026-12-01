@@ -798,11 +798,15 @@ impl GrokAgentPolicy {
 const GROK_MODEL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 type GrokModelCache =
-    std::sync::Mutex<std::collections::HashMap<PathBuf, (std::time::Instant, Vec<String>)>>;
+    std::sync::Mutex<std::collections::HashMap<PathBuf, (std::time::Instant, Option<Vec<String>>)>>;
 
 static GROK_CACHE: std::sync::OnceLock<GrokModelCache> = std::sync::OnceLock::new();
+/// Bumped by every cache clear, so a probe that began before a clear cannot store its older
+/// answer over the refreshed (empty) cache afterwards.
+static GROK_CACHE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn clear_grok_model_cache() {
+    GROK_CACHE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Some(cache) = GROK_CACHE.get()
         && let Ok(mut entries) = cache.lock()
     {
@@ -811,6 +815,13 @@ pub fn clear_grok_model_cache() {
 }
 
 pub fn discover_grok_models(executable: &Path) -> Vec<String> {
+    discover_grok_models_checked(executable).unwrap_or_default()
+}
+
+/// `None` means the `grok models` probe itself failed (would not start, timed out, non-zero
+/// exit, unreadable output); `Some(vec![])` means it ran but listed no models. Callers that
+/// tell a user to sign in need that difference.
+pub fn discover_grok_models_checked(executable: &Path) -> Option<Vec<String>> {
     let cache = GROK_CACHE.get_or_init(Default::default);
     let key = executable.to_path_buf();
     if let Ok(entries) = cache.lock()
@@ -819,26 +830,29 @@ pub fn discover_grok_models(executable: &Path) -> Vec<String> {
     {
         return models.clone();
     }
-    let models = discover_grok_models_uncached(executable);
-    if let Ok(mut entries) = cache.lock() {
+    let generation = GROK_CACHE_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    let models = discover_grok_models_uncached(executable, |_| {});
+    if let Ok(mut entries) = cache.lock()
+        && GROK_CACHE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == generation
+    {
         entries.insert(key, (std::time::Instant::now(), models.clone()));
     }
     models
 }
 
-fn discover_grok_models_uncached(executable: &Path) -> Vec<String> {
+fn discover_grok_models_uncached(
+    executable: &Path,
+    configure: impl FnOnce(&mut Command),
+) -> Option<Vec<String>> {
     let mut command = Command::new(executable);
     command.arg("models");
-    let Ok(result) = bounded_output(&mut command, 8_000, 65_536) else {
-        return Vec::new();
-    };
+    configure(&mut command);
+    let result = bounded_output(&mut command, 8_000, 65_536).ok()?;
     if result.exit_code != Some(0) {
-        return Vec::new();
+        return None;
     }
-    let Ok(text) = String::from_utf8(result.stdout.bytes) else {
-        return Vec::new();
-    };
-    parse_grok_models_output(&text)
+    let text = String::from_utf8(result.stdout.bytes).ok()?;
+    Some(parse_grok_models_output(&text))
 }
 
 /// Parses `grok models` output into deduplicated model slugs. Only the bullet lines under
@@ -1580,6 +1594,29 @@ impl AgentBackend {
             requested_model.trim()
         };
         let live = self.discover_live_models();
+        self.check_live_model(requested, &live)
+    }
+    /// Same check, but for a Grok task the catalog probe runs under the task's worker
+    /// environment (`configure`), uncached, so it sees no more of the host environment than
+    /// the generation command does.
+    pub(crate) fn resolve_live_model_with(
+        &self,
+        requested_model: &str,
+        configure: impl FnOnce(&mut Command),
+    ) -> Result<String> {
+        let Self::Grok(policy) = self else {
+            return self.resolve_live_model(requested_model);
+        };
+        let requested = if requested_model.trim().is_empty() {
+            self.model()
+        } else {
+            requested_model.trim()
+        };
+        let live =
+            discover_grok_models_uncached(&policy.executable.path, configure).unwrap_or_default();
+        self.check_live_model(requested, &live)
+    }
+    fn check_live_model(&self, requested: &str, live: &[String]) -> Result<String> {
         ensure!(
             live.is_empty() || live.iter().any(|m| m.trim() == requested),
             "approved model '{}' is not available in the {} live model catalog ({})",
@@ -3017,10 +3054,34 @@ impl Agents {
         } else {
             prompt
         };
-        let effective_model = task
-            .assignment
-            .backend
-            .resolve_live_model(&task.assignment.spec.model)?;
+        // The catalog probe launches the pinned CLI, so re-check the pin first: a CLI that
+        // updated in place after approval must not run. The window between this check and the
+        // spawn is not atomic.
+        task.assignment.backend.validate()?;
+        let effective_model = if task.assignment.spec.agentlet.is_some()
+            || task.assignment.spec.worker_env.is_some()
+        {
+            let passthrough = task
+                .assignment
+                .spec
+                .worker_env
+                .as_ref()
+                .map_or(&[][..], |env| env.passthrough.as_slice());
+            task.assignment.backend.resolve_live_model_with(
+                &task.assignment.spec.model,
+                |command| {
+                    crate::agentlet::configure_environment_with(
+                        command,
+                        Some(&task.assignment.backend),
+                        passthrough,
+                    )
+                },
+            )?
+        } else {
+            task.assignment
+                .backend
+                .resolve_live_model(&task.assignment.spec.model)?
+        };
         let mut command = task.assignment.backend.command_with_model_and_effort(
             &prompt,
             &task.assignment.workspace,
@@ -3793,6 +3854,8 @@ mod tests {
                 "{forbidden} must not be passed"
             );
         }
+        // A probe that cannot even start is a failure, not an empty (signed-out) catalog.
+        assert!(discover_grok_models_checked(&dir.path().join("no-such-grok")).is_none());
         // An empty requested model falls back to the pinned one.
         let fallback = policy.command_with_model("x", &ws, " ");
         assert!(fallback.args.iter().any(|a| a == "grok-4.6"));
