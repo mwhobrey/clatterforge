@@ -497,6 +497,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    #[command(name = "agent-create-grok")]
+    AgentCreateGrok {
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        grok_executable: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(name = "agent-list")]
     AgentList {
         #[arg(long)]
@@ -589,6 +598,9 @@ enum Commands {
         codex_home: Option<PathBuf>,
         #[arg(long)]
         agy_executable: Option<PathBuf>,
+        /// Pin the Grok Build CLI (`grok`).
+        #[arg(long)]
+        grok_executable: Option<PathBuf>,
         /// Pin the built-in local-model worker (this clatterforge binary) against an Ollama endpoint.
         #[arg(long)]
         local_executable: Option<PathBuf>,
@@ -1919,7 +1931,9 @@ fn render_policy(policy: &clatterforge::autonomy::Policy) -> String {
 
 fn agent_command(cli: &Cli) -> Result<bool> {
     use clatterforge::{
-        agents::{AgentBackend, AgentSpec, Agents, AgyAgentPolicy, CursorAgentPolicy},
+        agents::{
+            AgentBackend, AgentSpec, Agents, AgyAgentPolicy, CursorAgentPolicy, GrokAgentPolicy,
+        },
         codex::{CodexPolicy, Executable, PinnedCommand},
         inference::config::read_json,
     };
@@ -1980,6 +1994,23 @@ fn agent_command(cli: &Cli) -> Result<bool> {
             let agy = AgyAgentPolicy::inspect(agy_executable, spec.model.clone())?;
             let mut agents = Agents::open(&cli.state)?;
             let task = agents.create(spec, AgentBackend::Agy(agy))?;
+            let digest = task.assignment.digest()?;
+            if *json {
+                print(&serde_json::json!({"task": task, "assignment_digest": digest}))?;
+            } else {
+                println!("agent task {}  revision {}", task.id, task.revision);
+                println!("assignment_digest: {digest}");
+            }
+        }
+        Commands::AgentCreateGrok {
+            spec,
+            grok_executable,
+            json,
+        } => {
+            let spec: AgentSpec = read_json(spec)?;
+            let grok = GrokAgentPolicy::inspect(grok_executable, spec.model.clone())?;
+            let mut agents = Agents::open(&cli.state)?;
+            let task = agents.create(spec, AgentBackend::Grok(grok))?;
             let digest = task.assignment.digest()?;
             if *json {
                 print(&serde_json::json!({"task": task, "assignment_digest": digest}))?;
@@ -2097,6 +2128,7 @@ fn render_agent_preset(preset: &clatterforge::agent_preset::AgentPreset) -> Stri
             clatterforge::agents::AgentBackend::CursorAgent(_) => "cursor-agent",
             clatterforge::agents::AgentBackend::Codex(_) => "codex",
             clatterforge::agents::AgentBackend::Agy(_) => "agy",
+            clatterforge::agents::AgentBackend::Grok(_) => "grok",
             clatterforge::agents::AgentBackend::Local(_) => "local-model",
         },
         preset.backend.model(),
@@ -2142,7 +2174,7 @@ fn render_agent_preset(preset: &clatterforge::agent_preset::AgentPreset) -> Stri
 fn agent_preset_command(cli: &Cli) -> Result<bool> {
     use clatterforge::{
         agent_preset::AgentPresets,
-        agents::{AgentBackend, AgyAgentPolicy, CursorAgentPolicy},
+        agents::{AgentBackend, AgyAgentPolicy, CursorAgentPolicy, GrokAgentPolicy},
         codex::{CodexPolicy, Executable, PinnedCommand},
     };
     match &cli.command {
@@ -2182,6 +2214,7 @@ fn agent_preset_command(cli: &Cli) -> Result<bool> {
             codex_executable,
             codex_home,
             agy_executable,
+            grok_executable,
             local_executable,
             local_endpoint,
             allowed_files,
@@ -2204,12 +2237,17 @@ fn agent_preset_command(cli: &Cli) -> Result<bool> {
                 codex_executable,
                 codex_home,
                 agy_executable,
+                grok_executable,
                 local_executable,
             ) {
-                (Some(node), Some(index_js), None, None, None, None) => AgentBackend::CursorAgent(
-                    CursorAgentPolicy::inspect(node, index_js, model.clone())?,
-                ),
-                (None, None, Some(executable), Some(home), None, None) => {
+                (Some(node), Some(index_js), None, None, None, None, None) => {
+                    AgentBackend::CursorAgent(CursorAgentPolicy::inspect(
+                        node,
+                        index_js,
+                        model.clone(),
+                    )?)
+                }
+                (None, None, Some(executable), Some(home), None, None, None) => {
                     let verifier = PinnedCommand {
                         executable: Executable::new(verify_executable)?,
                         args: verify_args.clone(),
@@ -2221,10 +2259,13 @@ fn agent_preset_command(cli: &Cli) -> Result<bool> {
                         verifier,
                     )?)
                 }
-                (None, None, None, None, Some(executable), None) => {
+                (None, None, None, None, Some(executable), None, None) => {
                     AgentBackend::Agy(AgyAgentPolicy::inspect(executable, model.clone())?)
                 }
-                (None, None, None, None, None, Some(executable)) => {
+                (None, None, None, None, None, Some(executable), None) => {
+                    AgentBackend::Grok(GrokAgentPolicy::inspect(executable, model.clone())?)
+                }
+                (None, None, None, None, None, None, Some(executable)) => {
                     AgentBackend::Local(clatterforge::agents::LocalAgentPolicy::inspect(
                         executable,
                         local_endpoint
@@ -2235,7 +2276,7 @@ fn agent_preset_command(cli: &Cli) -> Result<bool> {
                     )?)
                 }
                 _ => bail!(
-                    "specify exactly one backend: --cursor-node + --cursor-index-js, --codex-executable + --codex-home, --agy-executable, or --local-executable"
+                    "specify exactly one backend: --cursor-node + --cursor-index-js, --codex-executable + --codex-home, --agy-executable, --grok-executable, or --local-executable"
                 ),
             };
             let preset = AgentPresets::open(&cli.state)?.create(
