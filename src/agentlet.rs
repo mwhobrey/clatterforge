@@ -404,6 +404,43 @@ impl Report {
 /// refused a permission still exits 0 and says so only in `stopReason` ("cancelled"), so the
 /// stop reason is the success signal, never the exit code.
 fn grok_report(bytes: &[u8], stderr_path: &Path) -> Result<Report> {
+    let doc = grok_end_turn(bytes, stderr_path)?;
+    let answer = doc["text"]
+        .as_str()
+        .context("missing final agentlet Grok text")?;
+    ensure!(
+        !answer.trim().is_empty(),
+        "agentlet CLI returned an empty response"
+    );
+    let value = crate::orchestration::extract_single_json_object(answer)?;
+    ensure!(
+        answer.trim_end().ends_with(value),
+        "agentlet report is not the final CLI content"
+    );
+    Report::parse(value)
+}
+
+/// A Grok run is complete only when its one JSON document says `end_turn`; an exit code of 0
+/// with any other stop reason (a refused write is "cancelled") means it did not finish.
+/// Standalone tasks have no agentlet report to parse, but they need this same check.
+pub fn require_grok_completion(receipt: &ProcessReceipt) -> Result<()> {
+    let log = &receipt.stdout;
+    ensure!(
+        !log.truncated
+            && log.artifact.bytes <= 4 * 1024 * 1024
+            && fs::metadata(&log.artifact.path)?.len() == log.artifact.bytes as u64
+            && log.total_bytes == log.artifact.bytes as u64,
+        "Grok output missing or truncated"
+    );
+    let bytes = fs::read(&log.artifact.path)?;
+    ensure!(
+        crate::digest(&bytes) == log.artifact.hash,
+        "Grok output artifact changed"
+    );
+    grok_end_turn(&bytes, &receipt.stderr.artifact.path).map(|_| ())
+}
+
+fn grok_end_turn(bytes: &[u8], stderr_path: &Path) -> Result<Value> {
     let doc: Value =
         serde_json::from_slice(bytes).context("agentlet Grok output is not one JSON document")?;
     let stop = doc["stopReason"].as_str().unwrap_or("");
@@ -419,21 +456,9 @@ fn grok_report(bytes: &[u8], stderr_path: &Path) -> Result<Report> {
             })
             .filter(|s| !s.is_empty())
             .map_or_else(String::new, |s| format!(" (stderr: {s})"));
-        anyhow::bail!("agentlet Grok run did not complete (stopReason={stop}){note}");
+        anyhow::bail!("Grok run did not complete (stopReason={stop}){note}");
     }
-    let answer = doc["text"]
-        .as_str()
-        .context("missing final agentlet Grok text")?;
-    ensure!(
-        !answer.trim().is_empty(),
-        "agentlet CLI returned an empty response"
-    );
-    let value = crate::orchestration::extract_single_json_object(answer)?;
-    ensure!(
-        answer.trim_end().ends_with(value),
-        "agentlet report is not the final CLI content"
-    );
-    Report::parse(value)
+    Ok(doc)
 }
 
 pub fn report_from_receipt(backend: &AgentBackend, receipt: &ProcessReceipt) -> Result<Report> {
@@ -1034,6 +1059,13 @@ mod tests {
         }))
         .unwrap();
         let err = report_from_receipt(&grok, &receipt(dir.path(), &refused))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cancelled"), "got: {err}");
+
+        // Standalone tasks have no report to parse but need the same completion check.
+        assert!(require_grok_completion(&receipt(dir.path(), &ok)).is_ok());
+        let err = require_grok_completion(&receipt(dir.path(), &refused))
             .unwrap_err()
             .to_string();
         assert!(err.contains("cancelled"), "got: {err}");
