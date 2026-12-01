@@ -14,19 +14,19 @@ Commits that change nothing public are recorded and skipped. The development-to-
 mapping lives in a private JSON file (default `<state>/oss-sync/published.json`), so the
 next run starts after the last published commit.
 
-By default each change goes through a pull request so CodeRabbit and CI review it before it
-reaches `main`: a run opens one PR (branch `sync/<dev sha>`) for the next unpublished change
-and stops. Later runs report that PR while it is open; once it is merged (rebase or squash),
-the next run records the merged commit and opens the PR for the following change. A PR closed
-without merging stops the sync until the operator decides. `--direct` pushes every pending
-change straight to `main` instead. `--bundle` puts every pending change on one PR branch,
-still one public commit per change, for when later changes fix the checks of earlier ones;
-after a rebase merge each change maps to its own commit, after a squash merge all of them map
-to the squash commit.
+By default the changes go through a pull request so CodeRabbit and CI review them before they
+reach `main`: a run opens one PR (branch `sync/bundle-<dev sha>`) carrying every pending change,
+still one public commit per change. While that PR is open, a later run adds the newer changes
+to the same branch as new commits (a fast-forward push, never a force push) and updates the
+PR title and body, so a fix for a review finding is an ordinary follow-up commit on the same
+PR. Once the PR is merged, the next run records it and opens a new one for whatever is
+pending. After a rebase merge each change maps to its own commit, after a squash merge all of
+them map to the squash commit. A PR closed without merging stops the sync until the operator
+decides. `--direct` pushes every pending change straight to `main` instead.
 
 Usage:
   python scripts/sync-public-repo.py --clone <public clone> --privacy-policy <deny list>
-      [--message <dev-sha>=<file>] [--no-push] [--direct | --bundle]
+      [--message <dev-sha>=<file>] [--no-push] [--direct]
 """
 import argparse
 import json
@@ -127,15 +127,15 @@ def gh(cwd, *args):
 
 
 def resolve_pending_pr(clone, state):
-    """Returns True when the sync may continue: no PR is waiting, or the waiting one merged."""
+    """Returns the PR view while the waiting PR is still open (new changes are added to it),
+    or None when no PR is waiting or the waiting one merged and was recorded."""
     pending = state.get('pending_pr')
     if not pending:
-        return True
+        return None
     view = json.loads(gh(clone, 'pr', 'view', str(pending['number']),
                          '--json', 'state,mergeCommit,url'))
     if view['state'] == 'OPEN':
-        print(f"waiting on {view['url']} for {pending['dev'][:7]}; nothing else opened")
-        return False
+        return view
     if view['state'] != 'MERGED' or not view.get('mergeCommit'):
         raise RuntimeError(f"{view['url']} was closed without merging; reopen it, or remove "
                            f"pending_pr from the state file to publish that change again")
@@ -150,7 +150,20 @@ def resolve_pending_pr(clone, state):
     git(clone, 'reset', '-q', '--hard', 'origin/main')
     label = pending.get('dev', pending.get('entries', [{}])[-1].get('dev', ''))
     print(f"recorded {label[:7]} -> {merged[:7]} from {view['url']}")
-    return True
+    return None
+
+
+def check_out_open_pr(clone, pending):
+    """Puts the clone on the open PR's branch as the remote has it, ready for more commits.
+    Refuses when main has moved past the branch point: the new commits are full-tree exports,
+    so they would silently undo whatever else reached main."""
+    branch = pending['branch']
+    git(clone, 'checkout', '-q', '-B', branch, f'origin/{branch}')
+    try:
+        git(clone, 'merge-base', '--is-ancestor', 'origin/main', 'HEAD')
+    except RuntimeError:
+        raise RuntimeError(f'main has commits that {branch} does not; close the PR, remove '
+                           'pending_pr from the state file and run again to bundle afresh')
 
 
 def bundle_mapping(clone, pending, merged):
@@ -198,7 +211,7 @@ def main():
     mode.add_argument('--direct', action='store_true',
                       help='push every pending change straight to main instead of opening a PR')
     mode.add_argument('--bundle', action='store_true',
-                      help='open one PR carrying every pending change, one commit each')
+                      help='accepted for old command lines; bundling is the default')
     parser.add_argument('--skip', action='append', default=[], metavar='SHA',
                         help='record a development commit as unpublished without exporting it; only '
                              'for a change reverted later in the pending range, since each later '
@@ -219,16 +232,30 @@ def main():
     if git(ROOT, 'status', '--porcelain').strip():
         raise RuntimeError('development checkout has uncommitted changes; commit or stash first')
     git(clone, 'fetch', '-q', 'origin')
+    open_pr = open_view = None
     if not args.direct:
-        if not resolve_pending_pr(clone, state):
-            return 0
-        args.state.write_text(json.dumps(state, indent=2) + '\n', encoding='utf-8')
-        last_dev = state['published'][-1]['dev']
-    if git(clone, 'rev-parse', 'HEAD').strip() != git(clone, 'rev-parse', 'origin/main').strip():
+        open_view = resolve_pending_pr(clone, state)
+        if open_view:
+            open_pr = state['pending_pr']
+            if 'entries' not in open_pr:
+                print(f"waiting on {open_view['url']}; it was opened one change at a time, "
+                      'so merge it first')
+                return 0
+            last_dev = open_pr['entries'][-1]['dev']
+        else:
+            args.state.write_text(json.dumps(state, indent=2) + '\n', encoding='utf-8')
+            last_dev = state['published'][-1]['dev']
+    if open_pr:
+        check_out_open_pr(clone, open_pr)
+    elif git(clone, 'rev-parse', 'HEAD').strip() != git(clone, 'rev-parse', 'origin/main').strip():
         raise RuntimeError('public clone is not at origin/main; reset it before syncing')
     pending = git(ROOT, 'rev-list', '--reverse', f'{last_dev}..HEAD').split()
     if not pending:
-        print('nothing to publish')
+        print(f"waiting on {open_view['url']}; nothing new to add" if open_view
+              else 'nothing to publish')
+        if open_pr:
+            git(clone, 'checkout', '-q', 'main')
+            git(clone, 'reset', '-q', '--hard', 'origin/main')
         return 0
 
     work = Path(tempfile.mkdtemp(prefix='public-sync-'))
@@ -267,46 +294,52 @@ def main():
             public_sha = git(clone, 'rev-parse', 'HEAD').strip()
             verify_commit(clone, export, args.privacy_policy)
             print(f'{sha[:7]} -> {public_sha[:7]} {message.splitlines()[0]}')
-            if not args.direct and not args.bundle:
-                # One reviewed change at a time: verify it, open its PR and stop.
-                verify_final(clone, args.privacy_policy)
-                if args.no_push:
-                    print('--no-push: verified locally; no branch pushed, no PR opened')
-                    return 0
-                branch, number, url = open_pull_request(clone, sha, message)
-                state['published'].extend(published)
-                state['pending_pr'] = {'dev': sha, 'branch': branch, 'number': number}
-                args.state.write_text(json.dumps(state, indent=2) + '\n', encoding='utf-8')
-                git(clone, 'reset', '-q', '--hard', 'origin/main')
-                print(f'opened {url}; merge it (rebase or squash), then run again')
-                return 0
             published.append({'dev': sha, 'public': public_sha})
-        if args.bundle and any(entry['public'] for entry in published):
+        if not args.direct and any(entry['public'] for entry in published):
             verify_final(clone, args.privacy_policy)
             if args.no_push:
                 print('--no-push: verified locally; no branch pushed, no PR opened')
                 return 0
-            base = git(clone, 'rev-parse', 'origin/main').strip()
             changes = [entry for entry in published if entry['public']]
             subjects = [git(clone, 'log', '-1', '--format=%s', entry['public']).strip() for entry in changes]
-            message = (f'Sync {len(changes)} changes' + '\n\n'
-                       + '\n'.join(f'- {s}' for s in subjects) + '\n\n'
-                       + 'Merge with rebase to keep one commit per change.')
-            branch, number, url = open_pull_request(
-                clone, pending[-1], message, branch=f'sync/bundle-{pending[-1][:12]}')
             subject_of = dict(zip((entry['dev'] for entry in changes), subjects))
-            state['pending_pr'] = {
-                'entries': [{'dev': entry['dev'], 'changed': bool(entry['public']),
-                             'subject': subject_of.get(entry['dev'])} for entry in published],
-                'base': base, 'title': f'Sync {len(changes)} changes',
-                'branch': branch, 'number': number}
+            entries = [{'dev': entry['dev'], 'changed': bool(entry['public']),
+                        'subject': subject_of.get(entry['dev'])} for entry in published]
+            all_subjects = ([e['subject'] for e in open_pr['entries'] if e['changed']]
+                            if open_pr else []) + subjects
+            title = f'Sync {len(all_subjects)} changes'
+            body = ('\n'.join(f'- {s}' for s in all_subjects) + '\n\n'
+                    + 'Merge with rebase to keep one commit per change.')
+            if open_pr:
+                # A normal PR update: the new commits go on the same branch (a fast-forward
+                # push, never a force push), so review state and CI history stay on one PR.
+                git(clone, 'push', '-q', 'origin', f"HEAD:refs/heads/{open_pr['branch']}")
+                gh(clone, 'pr', 'edit', str(open_pr['number']), '--title', title, '--body', body)
+                open_pr['entries'].extend(entries)
+                open_pr['title'] = title
+                url = open_view['url']
+                done = f'updated {url} with {len(changes)} more'
+            else:
+                base = git(clone, 'rev-parse', 'origin/main').strip()
+                branch, number, url = open_pull_request(
+                    clone, pending[-1], f'{title}\n\n{body}', branch=f'sync/bundle-{pending[-1][:12]}')
+                state['pending_pr'] = {'entries': entries, 'base': base, 'title': title,
+                                       'branch': branch, 'number': number}
+                done = f'opened {url}'
             args.state.write_text(json.dumps(state, indent=2) + '\n', encoding='utf-8')
+            git(clone, 'checkout', '-q', 'main')
             git(clone, 'reset', '-q', '--hard', 'origin/main')
-            print(f'opened {url}; merge it with rebase, then run again')
+            print(f'{done}; merge it with rebase, then run again')
             return 0
         if not args.direct:
             # Only skipped (no public change) commits were pending.
-            state['published'].extend(published)
+            if open_pr:
+                open_pr['entries'].extend({'dev': e['dev'], 'changed': False, 'subject': None}
+                                          for e in published)
+                git(clone, 'checkout', '-q', 'main')
+                git(clone, 'reset', '-q', '--hard', 'origin/main')
+            else:
+                state['published'].extend(published)
             args.state.write_text(json.dumps(state, indent=2) + '\n', encoding='utf-8')
             print('nothing public to open a PR for')
             return 0

@@ -63,6 +63,61 @@ class BundleMappingTests(unittest.TestCase):
             sync.bundle_mapping(self.root, self.pending, last)
 
 
+class OpenPullRequestTests(unittest.TestCase):
+    """A PR that is still open takes new commits on its own branch."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        tmp = Path(self.tmp.name)
+        self.origin, self.clone = tmp / 'origin.git', tmp / 'clone'
+        git(tmp, 'init', '-q', '--bare', '-b', 'main', str(self.origin))
+        git(tmp, 'clone', '-q', str(self.origin), str(self.clone))
+        self.commit('base')
+        git(self.clone, 'branch', '-M', 'main')
+        git(self.clone, 'push', '-q', 'origin', 'main')
+        self.pending = {'branch': 'sync/bundle-x', 'number': 7, 'title': 'Sync 1 changes',
+                        'entries': [{'dev': 'a' * 40, 'changed': True, 'subject': 'one'}]}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def commit(self, name):
+        (self.clone / name).write_text(name, encoding='utf-8')
+        git(self.clone, 'add', name)
+        git(self.clone, 'commit', '-qm', name)
+
+    def test_open_pr_is_returned_so_the_caller_can_add_to_it(self):
+        original = sync.gh
+        sync.gh = lambda *args: '{"state": "OPEN", "url": "https://example.invalid/pull/7"}'
+        try:
+            state = {'pending_pr': self.pending, 'published': []}
+            view = sync.resolve_pending_pr(self.clone, state)
+        finally:
+            sync.gh = original
+        self.assertEqual(view['url'], 'https://example.invalid/pull/7')
+        self.assertIn('pending_pr', state)
+
+    def test_branch_is_checked_out_as_the_remote_has_it(self):
+        git(self.clone, 'checkout', '-q', '-b', 'sync/bundle-x')
+        self.commit('pr-change')
+        git(self.clone, 'push', '-q', 'origin', 'sync/bundle-x')
+        git(self.clone, 'checkout', '-q', 'main')
+        git(self.clone, 'fetch', '-q', 'origin')
+        sync.check_out_open_pr(self.clone, self.pending)
+        self.assertEqual(git(self.clone, 'rev-parse', '--abbrev-ref', 'HEAD'), 'sync/bundle-x')
+        self.assertTrue((self.clone / 'pr-change').exists())
+
+    def test_branch_that_main_has_moved_past_is_refused(self):
+        git(self.clone, 'checkout', '-q', '-b', 'sync/bundle-x')
+        self.commit('pr-change')
+        git(self.clone, 'push', '-q', 'origin', 'sync/bundle-x')
+        git(self.clone, 'checkout', '-q', 'main')
+        self.commit('landed-elsewhere')
+        git(self.clone, 'push', '-q', 'origin', 'main')
+        with self.assertRaises(RuntimeError):
+            sync.check_out_open_pr(self.clone, self.pending)
+
+
 class IdentityExemptionTests(unittest.TestCase):
     def test_only_complete_identity_fields_are_exempt(self):
         with tempfile.TemporaryDirectory() as tmp:
