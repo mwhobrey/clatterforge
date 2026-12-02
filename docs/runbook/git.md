@@ -4,4 +4,4 @@ Inspect actual remotes, branch, HEAD and worktrees before edits. Preserve unrela
 
 Run the [contribution checks](../../CONTRIBUTING.md) appropriate to the change and `git diff --check`. Use a focused Gitmoji commit subject without trailers. A requested commit does not authorize creating a remote, pushing, publishing or deploying.
 
-Never publish private development history or runtime state as a side effect of preparing a source snapshot. The public initial tree is independent; the release exporter copies a curated set of tracked files and initializes fresh history with neutral contributor metadata. See [release preparation](../RELEASE.md).
+Work happens on a branch in this repository and reaches `main` through a reviewed pull request; `main` is protected. Never commit runtime state (`.conductor/`, `target/`, vaults, conversations, credentials) or anything that identifies the maintainer. `scripts/check-privacy.py` and the secret scan enforce the patterns in CI; the maintainer's private deny list runs in local `commit-msg` and `pre-push` hooks. See [release preparation](../RELEASE.md).
