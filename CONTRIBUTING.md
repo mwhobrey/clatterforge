@@ -18,7 +18,6 @@ From the repository root (use `python3` where `python` is not Python 3):
 cargo +1.90.0 fmt --check
 cargo +1.90.0 clippy --workspace --all-targets --locked -- -D warnings
 cargo +1.90.0 test --workspace --locked -- --test-threads=4
-python scripts/test-public-release.py
 ```
 
 Core, protocol and edge share the root workspace. `gui/` and `gui/src-tauri/` have separate manifests and lockfiles:

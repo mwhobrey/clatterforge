@@ -38,12 +38,8 @@ jobs:
             [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
             if ($errors) { throw "Syntax error in $($file.Name): $errors" }
           }
-      - name: Verify public source export boundaries
-        run: python scripts/test-public-release.py
       - name: Verify release manifest merging
         run: python scripts/test-merge-manifests.py
-      - name: Verify public sync bundle mapping
-        run: python scripts/test-sync-public-repo.py
       - run: cargo +1.90.0 build --locked --workspace
       - name: Verify managed-host restart and isolation
         run: python scripts/test-managed-host.py target/debug/clatterforge.exe

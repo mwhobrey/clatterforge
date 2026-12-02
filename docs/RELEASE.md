@@ -73,11 +73,4 @@ The desktop app uses the production web build and a content security policy that
 
 ## History: initial publication
 
-The repository was first published from a fresh export, so it shares no history with the private development repository. The exporter selects tracked source, lockfiles, tooling, examples and license material, overlays the public documentation templates from `docs/public/tree/`, checks every file against a private deny list, and writes a new directory with one independent commit under neutral contributor metadata:
-
-```sh
-python scripts/test-public-release.py
-python scripts/prepare-public-release.py --output PATH_TO_NEW_CANDIDATE --privacy-policy PATH_TO_PRIVATE_POLICY --initialize-git
-```
-
-Since then, changes reach this repository as reviewed pull requests built by `scripts/sync-public-repo.py`, which exports each development change, checks the full public history against the deny list and the privacy patterns, and runs a secret scan (gitleaks, when installed) before pushing.
+The repository was first published from a fresh export, so its history starts at the initial public commit. Since December 2, 2026 development happens in this repository directly, through ordinary branches and reviewed pull requests. The privacy patterns in `scripts/check-privacy.py` and the secret scan run in CI; the maintainer's private deny list runs in local commit and push hooks.

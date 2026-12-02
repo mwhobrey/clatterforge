@@ -4,7 +4,7 @@
 
 Each entry was true once and is false now. Dated history (ADRs, assessments, the current-state
 log) may still quote them and is not scanned; the maintained, user-facing documents below are.
-Runs in both the development repository and the public one: paths that do not exist are skipped.
+Paths that do not exist are skipped.
 """
 import argparse
 from pathlib import Path
@@ -35,11 +35,7 @@ MAINTAINED = [
     'README.md', 'CONTRIBUTING.md', 'SECURITY.md',
     'docs/ARCHITECTURE.md', 'docs/RELEASE.md', 'docs/runbook/integration.md',
     'docs/runbook/packaging.md', 'docs/runbook/managed-host.md',
-    'docs/public/tree/README.md', 'docs/public/tree/CONTRIBUTING.md', 'docs/public/tree/SECURITY.md',
-    'docs/public/tree/docs/ARCHITECTURE.md', 'docs/public/tree/docs/RELEASE.md',
-    'docs/public/tree/docs/runbook/integration.md', 'docs/public/tree/docs/runbook/packaging.md',
-    'docs/public/tree/docs/runbook/managed-host.md', 'docs/COWORKER_QUICKSTART.md',
-    'docs/PROVIDER_POLICY.md', 'docs/public/tree/docs/PROVIDER_POLICY.md',
+    'docs/PROVIDER_POLICY.md',
     'site/index.html',
 ]
 
