@@ -141,6 +141,9 @@ def resolve_pending_pr(clone, state):
                            f"pending_pr from the state file to publish that change again")
     merged = view['mergeCommit']['oid']
     git(clone, 'fetch', '-q', 'origin')
+    if view.get('title'):
+        # A squash commit is titled after the PR as it stood when merged, not as last recorded.
+        pending['title'] = view['title']
     if 'entries' in pending:
         state['published'].extend(bundle_mapping(clone, pending, merged))
     else:
@@ -151,6 +154,24 @@ def resolve_pending_pr(clone, state):
     label = pending.get('dev', pending.get('entries', [{}])[-1].get('dev', ''))
     print(f"recorded {label[:7]} -> {merged[:7]} from {view['url']}")
     return None
+
+
+def reconcile_push_intent(clone, pending):
+    """Settles a push an earlier run began and may not have finished recording. The intent is
+    written before the push, so a crash in between leaves it behind. If its head is on the
+    remote branch the push landed and its entries count as published; if not, nothing landed
+    and those changes are exported again. Returns True when the state changed."""
+    intent = pending.pop('intent', None)
+    if not intent:
+        return False
+    try:
+        git(clone, 'merge-base', '--is-ancestor', intent['head'], f"origin/{pending['branch']}")
+    except RuntimeError:
+        print('discarded the record of a push that never reached the branch')
+        return True
+    pending['entries'].extend(intent['entries'])
+    print(f"recorded {len(intent['entries'])} change(s) from an interrupted push")
+    return True
 
 
 def check_out_open_pr(clone, pending):
@@ -252,6 +273,8 @@ def main():
                 print(f"waiting on {open_view['url']}; it was opened one change at a time, "
                       'so merge it first')
                 return 0
+            if reconcile_push_intent(clone, open_pr):
+                args.state.write_text(json.dumps(state, indent=2) + '\n', encoding='utf-8')
             last_dev = open_pr['entries'][-1]['dev']
         else:
             args.state.write_text(json.dumps(state, indent=2) + '\n', encoding='utf-8')
@@ -269,9 +292,11 @@ def main():
             if open_view.get('title') != title:
                 # An earlier run pushed commits but failed before editing the PR text.
                 gh(clone, 'pr', 'edit', str(open_pr['number']), '--title', title, '--body', body)
+                print('refreshed the PR title and body')
+            if open_pr.get('title') != title:
+                # Also when the edit itself had landed and only the record was left behind.
                 open_pr['title'] = title
                 args.state.write_text(json.dumps(state, indent=2) + '\n', encoding='utf-8')
-                print('refreshed the PR title and body')
             git(clone, 'checkout', '-q', 'main')
             git(clone, 'reset', '-q', '--hard', 'origin/main')
         return 0
@@ -327,10 +352,16 @@ def main():
             if open_pr:
                 # A normal PR update: the new commits go on the same branch (a fast-forward
                 # push, never a force push), so review state and CI history stay on one PR.
+                # Write the intent first, so a crash after the push is settled by the next run
+                # instead of re-exporting commits that already landed (see reconcile_push_intent).
+                open_pr['intent'] = {'head': git(clone, 'rev-parse', 'HEAD').strip(),
+                                     'entries': entries}
+                args.state.write_text(json.dumps(state, indent=2) + '\n', encoding='utf-8')
                 git(clone, 'push', '-q', 'origin', f"HEAD:refs/heads/{open_pr['branch']}")
                 # Record what was pushed before touching the PR text: if the edit fails, the
                 # next run sees the title differ and redoes only the edit.
                 open_pr['entries'].extend(entries)
+                del open_pr['intent']
                 args.state.write_text(json.dumps(state, indent=2) + '\n', encoding='utf-8')
                 gh(clone, 'pr', 'edit', str(open_pr['number']), '--title', title, '--body', body)
                 open_pr['title'] = title

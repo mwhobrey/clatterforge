@@ -107,6 +107,47 @@ class OpenPullRequestTests(unittest.TestCase):
         self.assertEqual(git(self.clone, 'rev-parse', '--abbrev-ref', 'HEAD'), 'sync/bundle-x')
         self.assertTrue((self.clone / 'pr-change').exists())
 
+    def push_branch_with(self, name):
+        git(self.clone, 'checkout', '-q', '-b', 'sync/bundle-x')
+        self.commit(name)
+        head = git(self.clone, 'rev-parse', 'HEAD')
+        return head
+
+    def test_interrupted_push_that_landed_is_recorded_not_re_exported(self):
+        head = self.push_branch_with('pr-change')
+        git(self.clone, 'push', '-q', 'origin', 'sync/bundle-x')
+        git(self.clone, 'fetch', '-q', 'origin')
+        added = [{'dev': 'b' * 40, 'changed': True, 'subject': 'two'}]
+        self.pending['intent'] = {'head': head, 'entries': added}
+        self.assertTrue(sync.reconcile_push_intent(self.clone, self.pending))
+        self.assertNotIn('intent', self.pending)
+        self.assertEqual([e['dev'] for e in self.pending['entries']], ['a' * 40, 'b' * 40])
+
+    def test_interrupted_push_that_never_landed_is_dropped(self):
+        head = self.push_branch_with('pr-change')
+        git(self.clone, 'checkout', '-q', 'main')
+        self.pending['intent'] = {'head': head, 'entries': [
+            {'dev': 'b' * 40, 'changed': True, 'subject': 'two'}]}
+        self.assertTrue(sync.reconcile_push_intent(self.clone, self.pending))
+        self.assertNotIn('intent', self.pending)
+        self.assertEqual(len(self.pending['entries']), 1)
+
+    def test_no_intent_changes_nothing(self):
+        self.assertFalse(sync.reconcile_push_intent(self.clone, self.pending))
+
+    def test_squash_title_comes_from_the_pr_as_merged(self):
+        self.commit('Sync 2 changes (#7)')
+        squash = git(self.clone, 'rev-parse', 'HEAD')
+        original = sync.gh
+        sync.gh = lambda *args: ('{"state": "MERGED", "url": "u", "title": "Sync 2 changes", '
+                                 '"mergeCommit": {"oid": "%s"}}' % squash)
+        try:
+            state = {'pending_pr': self.pending, 'published': []}
+            sync.resolve_pending_pr(self.clone, state)
+        finally:
+            sync.gh = original
+        self.assertEqual(state['published'][-1]['public'], squash)
+
     def test_branch_that_main_has_moved_past_is_refused(self):
         git(self.clone, 'checkout', '-q', '-b', 'sync/bundle-x')
         self.commit('pr-change')
