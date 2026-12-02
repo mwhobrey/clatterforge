@@ -133,7 +133,7 @@ def resolve_pending_pr(clone, state):
     if not pending:
         return None
     view = json.loads(gh(clone, 'pr', 'view', str(pending['number']),
-                         '--json', 'state,mergeCommit,url'))
+                         '--json', 'state,mergeCommit,url,title'))
     if view['state'] == 'OPEN':
         return view
     if view['state'] != 'MERGED' or not view.get('mergeCommit'):
@@ -163,7 +163,18 @@ def check_out_open_pr(clone, pending):
         git(clone, 'merge-base', '--is-ancestor', 'origin/main', 'HEAD')
     except RuntimeError:
         raise RuntimeError(f'main has commits that {branch} does not; close the PR, remove '
-                           'pending_pr from the state file and run again to bundle afresh')
+                           'pending_pr from the state file, reset the public clone '
+                           "(`git checkout main` then `git reset --hard origin/main`) and run again "
+                           'to bundle afresh')
+
+
+def pr_text(entries):
+    """Title and body of the bundle PR, derived from the recorded entries alone, so a failed
+    edit can be redone later without exporting anything."""
+    subjects = [entry['subject'] for entry in entries if entry['changed']]
+    return (f'Sync {len(subjects)} changes',
+            '\n'.join(f'- {s}' for s in subjects) + '\n\n'
+            + 'Merge with rebase to keep one commit per change.')
 
 
 def bundle_mapping(clone, pending, merged):
@@ -254,6 +265,13 @@ def main():
         print(f"waiting on {open_view['url']}; nothing new to add" if open_view
               else 'nothing to publish')
         if open_pr:
+            title, body = pr_text(open_pr['entries'])
+            if open_view.get('title') != title:
+                # An earlier run pushed commits but failed before editing the PR text.
+                gh(clone, 'pr', 'edit', str(open_pr['number']), '--title', title, '--body', body)
+                open_pr['title'] = title
+                args.state.write_text(json.dumps(state, indent=2) + '\n', encoding='utf-8')
+                print('refreshed the PR title and body')
             git(clone, 'checkout', '-q', 'main')
             git(clone, 'reset', '-q', '--hard', 'origin/main')
         return 0
@@ -305,17 +323,16 @@ def main():
             subject_of = dict(zip((entry['dev'] for entry in changes), subjects))
             entries = [{'dev': entry['dev'], 'changed': bool(entry['public']),
                         'subject': subject_of.get(entry['dev'])} for entry in published]
-            all_subjects = ([e['subject'] for e in open_pr['entries'] if e['changed']]
-                            if open_pr else []) + subjects
-            title = f'Sync {len(all_subjects)} changes'
-            body = ('\n'.join(f'- {s}' for s in all_subjects) + '\n\n'
-                    + 'Merge with rebase to keep one commit per change.')
+            title, body = pr_text((open_pr['entries'] if open_pr else []) + entries)
             if open_pr:
                 # A normal PR update: the new commits go on the same branch (a fast-forward
                 # push, never a force push), so review state and CI history stay on one PR.
                 git(clone, 'push', '-q', 'origin', f"HEAD:refs/heads/{open_pr['branch']}")
-                gh(clone, 'pr', 'edit', str(open_pr['number']), '--title', title, '--body', body)
+                # Record what was pushed before touching the PR text: if the edit fails, the
+                # next run sees the title differ and redoes only the edit.
                 open_pr['entries'].extend(entries)
+                args.state.write_text(json.dumps(state, indent=2) + '\n', encoding='utf-8')
+                gh(clone, 'pr', 'edit', str(open_pr['number']), '--title', title, '--body', body)
                 open_pr['title'] = title
                 url = open_view['url']
                 done = f'updated {url} with {len(changes)} more'

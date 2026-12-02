@@ -1985,6 +1985,7 @@ fn concurrent_codex_coding_run_dispatch_admits_exactly_one_execution() {
     assert!(leases.is_empty(), "{leases:?}");
 }
 
+#[cfg(windows)]
 fn fake_grok() -> &'static Path {
     static FIXTURE: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
     &FIXTURE
@@ -2003,11 +2004,13 @@ fn fake_grok() -> &'static Path {
         })
         .1
 }
+#[cfg(windows)]
 fn grok_policy() -> AgentBackend {
     AgentBackend::Grok(
         clatterforge::agents::GrokAgentPolicy::inspect(fake_grok(), "grok-4.7".into()).unwrap(),
     )
 }
+#[cfg(windows)]
 fn grok_spec(repo: &Path, objective: &str) -> AgentSpec {
     AgentSpec {
         target: "grok".into(),
