@@ -1316,3 +1316,92 @@ fn test_detect_verifiers_excludes_tauri_bundle_when_dist_untracked() {
     );
     assert_eq!(verifiers[1].0.args, vec!["test", "--locked"]);
 }
+
+#[test]
+fn npm_verifier_with_a_lockfile_gets_install_then_build_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let npm = std::path::Path::new("C:/tools/npm.exe");
+    fs::write(
+        repo.join("package.json"),
+        r#"{"scripts":{"test":"vitest run","build":"turbo run build"}}"#,
+    )
+    .unwrap();
+    // No lockfile: nothing reproducible to install from.
+    assert!(clatterforge::onboard::detect_workspace_setup(repo, npm).is_none());
+
+    fs::write(repo.join("package-lock.json"), "{}").unwrap();
+    let setup = clatterforge::onboard::detect_workspace_setup(repo, npm).unwrap();
+    let argv: Vec<Vec<String>> = setup.steps.iter().map(|s| s.args.clone()).collect();
+    assert_eq!(
+        argv,
+        vec![
+            vec!["ci", "--prefer-offline", "--no-audit", "--no-fund"],
+            vec!["run", "build"],
+        ]
+    );
+    assert!(setup.steps.iter().all(|s| s.executable == npm));
+
+    // No build script: install only.
+    fs::write(
+        repo.join("package.json"),
+        r#"{"scripts":{"test":"vitest run"}}"#,
+    )
+    .unwrap();
+    let setup = clatterforge::onboard::detect_workspace_setup(repo, npm).unwrap();
+    assert_eq!(setup.steps.len(), 1);
+
+    // Another verifier never gets npm setup, lockfile or not.
+    assert!(
+        clatterforge::onboard::detect_workspace_setup(repo, std::path::Path::new("cargo.exe"))
+            .is_none()
+    );
+}
+
+#[test]
+fn onboarding_an_npm_repository_gives_every_worker_the_workspace_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_fixture_repo(&dir);
+    fs::write(
+        repo.join("package.json"),
+        r#"{"scripts":{"test":"vitest run","build":"tsc -b"}}"#,
+    )
+    .unwrap();
+    fs::write(repo.join("package-lock.json"), "{}").unwrap();
+    git(&repo, &["add", "."]).unwrap();
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "core.hooksPath=",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "npm",
+        ],
+    )
+    .unwrap();
+    let (_, env, verifier) = hermetic_all_clis_env();
+    let npm = verifier.with_file_name(format!("npm{}", std::env::consts::EXE_SUFFIX));
+    if !npm.exists() {
+        fs::copy(verifier, &npm).unwrap();
+    }
+    let state = dir.path().join("state-npm");
+    fs::create_dir_all(&state).unwrap();
+    let mut request = onboard_request(&repo, &npm, &[]);
+    request.verifier_args = vec!["test".into()];
+    let profile = execute_onboard_in(&state, request, env).expect("onboard npm repository");
+    for worker in &profile.workers {
+        let setup = worker
+            .preset
+            .workspace_setup
+            .as_ref()
+            .unwrap_or_else(|| panic!("{} has no workspace setup", worker.preset.name));
+        assert_eq!(setup.steps.len(), 2, "{}", worker.preset.name);
+    }
+}

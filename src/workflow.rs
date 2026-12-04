@@ -5690,6 +5690,7 @@ mod tests {
             soft_timeouts: false,
             sandbox: None,
             env_passthrough: Vec::new(),
+            workspace_setup: None,
         };
         let mk_repo = || Repository {
             checkout: dir.path().to_path_buf(),
@@ -5996,6 +5997,7 @@ mod tests {
                     soft_timeouts: false,
                     sandbox: None,
                     env_passthrough: Vec::new(),
+                    workspace_setup: None,
                 },
                 purpose: "impl".into(),
             }],
@@ -6337,6 +6339,7 @@ mod tests {
                 soft_timeouts: false,
                 sandbox: None,
                 env_passthrough: Vec::new(),
+                workspace_setup: None,
             },
             purpose: "codex worker".into(),
         };
@@ -6364,6 +6367,7 @@ mod tests {
                 soft_timeouts: false,
                 sandbox: None,
                 env_passthrough: Vec::new(),
+                workspace_setup: None,
             },
             purpose: "agy worker".into(),
         };
@@ -6636,6 +6640,7 @@ mod tests {
                 soft_timeouts: false,
                 sandbox: None,
                 env_passthrough: Vec::new(),
+                workspace_setup: None,
             },
             purpose: format!("{name} scope"),
         };
@@ -7086,6 +7091,7 @@ mod tests {
                     soft_timeouts: false,
                     sandbox: None,
                     env_passthrough: Vec::new(),
+                    workspace_setup: None,
                 },
                 purpose: format!("{name} specialist"),
             };
@@ -7470,6 +7476,7 @@ mod tests {
                 soft_timeouts: false,
                 sandbox: None,
                 env_passthrough: Vec::new(),
+                workspace_setup: None,
             },
             purpose: format!("{name} specialist"),
         };
