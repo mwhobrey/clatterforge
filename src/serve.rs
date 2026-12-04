@@ -4121,6 +4121,7 @@ mod tests {
             effort: None,
             sandbox: None,
             worker_env: None,
+            workspace_setup: None,
         };
         let backend = crate::agents::AgentBackend::Local(
             crate::agents::LocalAgentPolicy::inspect(

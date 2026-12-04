@@ -55,6 +55,9 @@ pub struct AgentPreset {
     /// allowlist (#34), for example a CLI that authenticates with an API key variable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_passthrough: Vec<String>,
+    /// Commands that make a fresh worktree buildable before the worker starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_setup: Option<crate::agents::WorkspaceSetup>,
 }
 
 /// Plain variable names, at most 32 of them.
@@ -124,6 +127,7 @@ impl AgentPreset {
             worker_env: Some(crate::agents::WorkerEnvironment {
                 passthrough: self.env_passthrough.clone(),
             }),
+            workspace_setup: self.workspace_setup.clone(),
         }
     }
 
@@ -410,6 +414,7 @@ impl AgentPresets {
             soft_timeouts: false,
             sandbox: None,
             env_passthrough: Vec::new(),
+            workspace_setup: None,
         };
         self.connection.execute(
             "INSERT INTO agent_presets VALUES (?1, ?2)",
@@ -440,6 +445,25 @@ impl AgentPresets {
         }
         preset.tier = tier;
         preset.allowed_models = cleaned;
+        self.connection.execute(
+            "UPDATE agent_presets SET record=?2 WHERE name=?1",
+            params![preset.name, serde_json::to_string(&preset)?],
+        )?;
+        Ok(preset)
+    }
+
+    /// Sets the commands that prepare each fresh worktree. Tasks already assigned keep what
+    /// their approval recorded.
+    pub fn set_workspace_setup(
+        &self,
+        name: &str,
+        setup: Option<crate::agents::WorkspaceSetup>,
+    ) -> Result<AgentPreset> {
+        let mut preset = self.get(name)?;
+        if let Some(setup) = &setup {
+            setup.validate()?;
+        }
+        preset.workspace_setup = setup;
         self.connection.execute(
             "UPDATE agent_presets SET record=?2 WHERE name=?1",
             params![preset.name, serde_json::to_string(&preset)?],

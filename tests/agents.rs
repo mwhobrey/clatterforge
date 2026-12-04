@@ -106,6 +106,7 @@ fn spec(repo: &Path, objective: &str) -> AgentSpec {
         effort: None,
         sandbox: None,
         worker_env: None,
+        workspace_setup: None,
     }
 }
 fn policy() -> AgentBackend {
@@ -2054,4 +2055,137 @@ fn a_grok_task_runs_the_exact_policy_command_and_reaches_review_only_on_end_turn
     let refused = agents.run(&approved.id, approved.revision).unwrap();
     assert_eq!(refused.status, AgentStatus::NeedsWork, "{refused:?}");
     assert!(format!("{refused:?}").contains("cancelled"), "{refused:?}");
+}
+
+fn fake_setup() -> &'static Path {
+    static FIXTURE: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
+    &FIXTURE
+        .get_or_init(|| {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("fake_setup.exe");
+            assert!(
+                Command::new("rustc")
+                    .args(["tests/fixtures/fake_setup.rs", "-o"])
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            (temp, path)
+        })
+        .1
+}
+
+/// A fixture repository that ignores `deps/`, the way a Node repository ignores
+/// `node_modules`, with a verifier that fails unless setup installed into it.
+fn setup_attempt(mode: &str) -> (TempDir, PathBuf, Agents, clatterforge::agents::AgentTask) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture_repo(dir.path());
+    fs::write(repo.join(".gitignore"), "deps/\n").unwrap();
+    git(&repo, &["add", ".gitignore"]).unwrap();
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "core.hooksPath=",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "ignore deps",
+        ],
+    )
+    .unwrap();
+    let state = dir.path().join("state");
+    let mut agents = Agents::open(&state).unwrap();
+    let mut specification = spec(&repo, "normal");
+    specification.verify_args = vec!["needs_deps".into()];
+    specification.workspace_setup = Some(clatterforge::agents::WorkspaceSetup {
+        steps: vec![clatterforge::agents::SetupStep {
+            executable: fake_setup().into(),
+            args: vec![mode.into()],
+        }],
+        timeout_ms: 10_000,
+    });
+    let task = agents.create(specification, policy()).unwrap();
+    let task = agents
+        .approve(
+            &task.id,
+            task.revision,
+            &task.assignment.digest().unwrap(),
+            "fixture",
+        )
+        .unwrap();
+    (dir, state, agents, task)
+}
+
+#[test]
+fn workspace_setup_runs_in_the_fresh_worktree_before_the_worker() {
+    let (_dir, _state, mut agents, approved) = setup_attempt("install");
+    let done = agents.run(&approved.id, approved.revision).unwrap();
+    assert_eq!(done.status, AgentStatus::AwaitingReview, "{:?}", done.error);
+    assert!(
+        done.assignment
+            .workspace
+            .join("deps/installed.txt")
+            .is_file()
+    );
+    let stages: Vec<String> = agents
+        .routing(&approved.id)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.stage)
+        .collect();
+    let position = |stage: &str| stages.iter().position(|s| s == stage).unwrap();
+    assert!(position("workspace_setup_completed") < position("generation_launched"));
+}
+
+#[test]
+fn failed_workspace_setup_stops_the_attempt_before_the_worker_launches() {
+    let (_dir, _state, mut agents, approved) = setup_attempt("fail");
+    let done = agents.run(&approved.id, approved.revision).unwrap();
+    assert_eq!(done.status, AgentStatus::Failed);
+    let error = done.error.unwrap_or_default();
+    assert!(error.contains("workspace setup step 1"), "{error}");
+    assert!(error.contains("lockfile out of date"), "{error}");
+    assert!(done.execution.is_none());
+    assert!(
+        !agents
+            .routing(&approved.id)
+            .unwrap()
+            .iter()
+            .any(|e| e.stage == "generation_launched")
+    );
+}
+
+#[test]
+fn workspace_setup_cannot_leave_a_tracked_change_for_review() {
+    let (_dir, _state, mut agents, approved) = setup_attempt("touch_tracked");
+    let done = agents.run(&approved.id, approved.revision).unwrap();
+    assert_eq!(done.status, AgentStatus::AwaitingReview, "{:?}", done.error);
+    assert_eq!(
+        fs::read_to_string(done.assignment.workspace.join("README.md")).unwrap(),
+        "fixture\n"
+    );
+    assert!(
+        agents
+            .routing(&approved.id)
+            .unwrap()
+            .iter()
+            .any(|e| e.stage == "workspace_setup_restored_tracked_files")
+    );
+}
+
+#[test]
+fn workspace_setup_that_leaves_unignored_files_fails_before_the_worker() {
+    let (_dir, _state, mut agents, approved) = setup_attempt("litter");
+    let done = agents.run(&approved.id, approved.revision).unwrap();
+    assert_eq!(done.status, AgentStatus::Failed);
+    let error = done.error.unwrap_or_default();
+    assert!(error.contains("stray.log"), "{error}");
+    assert!(done.execution.is_none());
 }
