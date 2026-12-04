@@ -375,6 +375,78 @@ fn grok_is_preferred_and_cursor_agent_is_only_the_fallback() {
     }
 }
 
+/// A machine with every coding CLI installed: cursor-agent, codex, agy and grok.
+fn hermetic_all_clis_env() -> &'static (TempDir, DiscoveryEnv, PathBuf) {
+    static ENV: OnceLock<(TempDir, DiscoveryEnv, PathBuf)> = OnceLock::new();
+    ENV.get_or_init(|| {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        for (fixture, name) in [
+            ("fake_cursor_agent.rs", "node"),
+            ("fake_grok.rs", "grok"),
+            ("fake_codex_coding_agent.rs", "codex"),
+            ("fake_agy.rs", "agy"),
+        ] {
+            assert!(
+                std::process::Command::new("rustc")
+                    .arg(format!("tests/fixtures/{fixture}"))
+                    .arg("-o")
+                    .arg(temp.path().join(exe(name)))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let verifier_path = temp.path().join(exe("cargo"));
+        fs::copy(temp.path().join(exe("node")), &verifier_path).unwrap();
+        let versions = temp
+            .path()
+            .join("cursor-agent")
+            .join("versions")
+            .join("2026.1.0");
+        fs::create_dir_all(&versions).unwrap();
+        fs::write(versions.join("index.js"), "// hermetic fixture").unwrap();
+        fs::create_dir_all(temp.path().join(".codex")).unwrap();
+        let env = DiscoveryEnv::isolated(temp.path());
+        (temp, env, verifier_path)
+    })
+}
+
+#[test]
+fn onboarding_with_every_coding_cli_installed_fits_the_worker_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_fixture_repo(&dir);
+    let (_, env, verifier) = hermetic_all_clis_env();
+
+    // Automatic selection: grok replaces cursor-agent, so codex 4 + agy 2 + grok 3.
+    let state = dir.path().join("state-auto");
+    fs::create_dir_all(&state).unwrap();
+    let profile = execute_onboard_in(&state, onboard_request(&repo, verifier, &[]), env)
+        .expect("onboard with every CLI installed");
+    assert_eq!(profile.workers.len(), 9);
+    for target in ["codex", "agy", "grok"] {
+        assert!(
+            profile
+                .workers
+                .iter()
+                .any(|w| w.preset.backend.target().contains(target)),
+            "no {target} worker"
+        );
+    }
+
+    // Every CLI asked for explicitly: cursor-agent takes the fast slot from codex, still 9.
+    let state = dir.path().join("state-explicit");
+    fs::create_dir_all(&state).unwrap();
+    let profile = execute_onboard_in(
+        &state,
+        onboard_request(&repo, verifier, &["cursor", "codex", "agy", "grok"]),
+        env,
+    )
+    .expect("onboard with every CLI requested");
+    assert_eq!(profile.workers.len(), 9);
+    assert!(profile.workers.len() <= clatterforge::workflow::MAX_WORKFLOW_WORKERS);
+}
+
 #[test]
 fn test_probe_environment_clean_repo() {
     let dir = tempfile::tempdir().unwrap();

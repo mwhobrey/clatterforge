@@ -29,6 +29,9 @@ use std::{
 };
 
 pub const MAX_REVIEW_COMMENTS: usize = 50;
+/// Onboarding with every coding CLI installed binds up to 10 workers (local + codex 4 + agy 2 +
+/// grok 3), so the cap leaves room for one more backend tier.
+pub const MAX_WORKFLOW_WORKERS: usize = 12;
 const MAX_COMMENT_CHARS: usize = 2000;
 const MAX_EXCERPT_CHARS: usize = 1000;
 
@@ -163,10 +166,19 @@ impl Profile {
             "profile identity required"
         );
         ensure!(
-            (1..=8).contains(&self.max_steps)
-                && (100..=120000).contains(&self.decision_timeout_ms)
-                && (1..=8).contains(&self.workers.len()),
-            "workflow budgets outside bounds"
+            (1..=8).contains(&self.max_steps),
+            "workflow max_steps {} outside 1..=8",
+            self.max_steps
+        );
+        ensure!(
+            (100..=120000).contains(&self.decision_timeout_ms),
+            "workflow decision timeout {} ms outside 100..=120000",
+            self.decision_timeout_ms
+        );
+        ensure!(
+            (1..=MAX_WORKFLOW_WORKERS).contains(&self.workers.len()),
+            "workflow has {} workers; a profile holds 1..={MAX_WORKFLOW_WORKERS}",
+            self.workers.len()
         );
         self.inference.validate()?;
         ensure!(
