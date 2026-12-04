@@ -369,7 +369,7 @@ impl JsonlObserver {
     fn finish_line(&mut self) {
         if self.receipt.error.is_none() {
             let parsed = if self.oversized {
-                Err(anyhow::anyhow!("Codex event exceeds 256 KiB"))
+                self.oversized_tool_item()
             } else {
                 self.event()
             };
@@ -379,6 +379,40 @@ impl JsonlObserver {
         }
         self.line.clear();
         self.oversized = false;
+    }
+    /// Codex inlines a tool's whole output in its item event, so one broad search can exceed
+    /// `MAX_EVENT`. Only the retained prefix is known, so only that shape is accepted: an
+    /// `item.*` event for a tool item inside the active turn. Anything that could carry the
+    /// answer, an error or a turn boundary still fails the run.
+    fn oversized_tool_item(&mut self) -> Result<()> {
+        const TOOL_ITEMS: [&str; 5] = [
+            "command_execution",
+            "file_change",
+            "mcp_tool_call",
+            "web_search",
+            "todo_list",
+        ];
+        let rest = ["item.started", "item.updated", "item.completed"]
+            .iter()
+            .find_map(|kind| {
+                self.line
+                    .strip_prefix(format!("{{\"type\":\"{kind}\",\"item\":{{").as_bytes())
+            });
+        let item_type = rest.and_then(|rest| {
+            let head = &rest[..rest.len().min(512)];
+            let marker = b"\"type\":\"";
+            let start = head.windows(marker.len()).position(|w| w == marker)? + marker.len();
+            let len = head[start..].iter().position(|b| *b == b'"')?;
+            std::str::from_utf8(&head[start..start + len]).ok()
+        });
+        ensure!(
+            item_type.is_some_and(|t| TOOL_ITEMS.contains(&t))
+                && self.receipt.turn_started
+                && !self.receipt.turn_completed,
+            "Codex event exceeds 256 KiB"
+        );
+        self.receipt.events += 1;
+        Ok(())
     }
     fn event(&mut self) -> Result<()> {
         let value: Value = serde_json::from_slice(&self.line).context("invalid Codex JSONL")?;
@@ -475,6 +509,51 @@ mod tests {
             observer.finish().error.as_deref(),
             Some("Codex event exceeds 256 KiB")
         );
+    }
+    #[test]
+    fn an_oversized_tool_output_event_does_not_void_a_completed_turn() {
+        let big = format!(
+            "{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_8\",\"type\":\"command_execution\",\"aggregated_output\":\"{}\"}}}}
+",
+            "x".repeat(MAX_EVENT * 2)
+        );
+        let mut observer = JsonlObserver::default();
+        observer.feed(
+            b"{\"type\":\"thread.started\",\"thread_id\":\"thread\"}
+{\"type\":\"turn.started\"}
+",
+        );
+        observer.feed(big.as_bytes());
+        observer.feed(b"{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"usable\"}}
+{\"type\":\"turn.completed\"}
+");
+        let receipt = observer.finish();
+        assert!(receipt.completed(), "{:?}", receipt.error);
+        assert_eq!(receipt.events, 5);
+
+        // The same size as the agent's own message, or outside a turn, still fails.
+        for line in [
+            big.replace("command_execution", "agent_message"),
+            big.replace("item.completed", "turn.failed"),
+        ] {
+            let mut observer = JsonlObserver::default();
+            observer.feed(
+                b"{\"type\":\"thread.started\",\"thread_id\":\"thread\"}
+{\"type\":\"turn.started\"}
+",
+            );
+            observer.feed(line.as_bytes());
+            observer.feed(b"{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"usable\"}}
+{\"type\":\"turn.completed\"}
+");
+            assert_eq!(
+                observer.finish().error.as_deref(),
+                Some("Codex event exceeds 256 KiB")
+            );
+        }
+        let mut observer = JsonlObserver::default();
+        observer.feed(big.as_bytes());
+        assert!(!observer.finish().completed());
     }
     #[test]
     fn codex_model_discovery_skips_hidden_and_unsupported_entries() {
