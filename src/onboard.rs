@@ -363,6 +363,46 @@ pub fn find_grok_in(env: &DiscoveryEnv) -> Option<PathBuf> {
     })
 }
 
+/// Setup for a worktree whose npm verifier needs installed packages: `npm ci` from the
+/// lockfile, then `npm run build` when the root defines one (workspace packages often
+/// export built output their tests import). Uses the verifier's own npm. `None` when the
+/// verifier is not npm or there is no lockfile to install from.
+pub fn detect_workspace_setup(
+    repo_path: &Path,
+    verifier: &Path,
+) -> Option<crate::agents::WorkspaceSetup> {
+    let is_npm = verifier
+        .file_stem()
+        .is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case("npm"));
+    let has_lockfile = repo_path.join("package-lock.json").is_file()
+        || repo_path.join("npm-shrinkwrap.json").is_file();
+    if !is_npm || !has_lockfile {
+        return None;
+    }
+    let step = |args: &[&str]| crate::agents::SetupStep {
+        executable: verifier.to_path_buf(),
+        args: args.iter().map(|a| a.to_string()).collect(),
+    };
+    let mut steps = vec![step(&["ci", "--prefer-offline", "--no-audit", "--no-fund"])];
+    let has_build = std::fs::read_to_string(repo_path.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|pkg| {
+            pkg.get("scripts")?
+                .get("build")?
+                .as_str()
+                .map(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(false);
+    if has_build {
+        steps.push(step(&["run", "build"]));
+    }
+    Some(crate::agents::WorkspaceSetup {
+        steps,
+        timeout_ms: 900_000,
+    })
+}
+
 pub fn detect_verifier(repo_path: &Path) -> (Option<DetectedVerifier>, Vec<String>) {
     detect_verifier_in(repo_path, &DiscoveryEnv::from_process())
 }
@@ -2255,6 +2295,14 @@ pub fn execute_onboard_with_progress(
         );
         for (preset_name, _) in &worker_pairs {
             presets.set_soft_timeouts(preset_name, true)?;
+        }
+
+        if let Some(setup) = detect_workspace_setup(&repo.checkout, &req.verifier_executable) {
+            for name in &managed_preset_names {
+                if presets.get(name).is_ok() {
+                    presets.set_workspace_setup(name, Some(setup.clone()))?;
+                }
+            }
         }
 
         let decision_timeout_ms = if req.low_spec { 120_000 } else { 60_000 };

@@ -375,6 +375,78 @@ fn grok_is_preferred_and_cursor_agent_is_only_the_fallback() {
     }
 }
 
+/// A machine with every coding CLI installed: cursor-agent, codex, agy and grok.
+fn hermetic_all_clis_env() -> &'static (TempDir, DiscoveryEnv, PathBuf) {
+    static ENV: OnceLock<(TempDir, DiscoveryEnv, PathBuf)> = OnceLock::new();
+    ENV.get_or_init(|| {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        for (fixture, name) in [
+            ("fake_cursor_agent.rs", "node"),
+            ("fake_grok.rs", "grok"),
+            ("fake_codex_coding_agent.rs", "codex"),
+            ("fake_agy.rs", "agy"),
+        ] {
+            assert!(
+                std::process::Command::new("rustc")
+                    .arg(format!("tests/fixtures/{fixture}"))
+                    .arg("-o")
+                    .arg(temp.path().join(exe(name)))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let verifier_path = temp.path().join(exe("cargo"));
+        fs::copy(temp.path().join(exe("node")), &verifier_path).unwrap();
+        let versions = temp
+            .path()
+            .join("cursor-agent")
+            .join("versions")
+            .join("2026.1.0");
+        fs::create_dir_all(&versions).unwrap();
+        fs::write(versions.join("index.js"), "// hermetic fixture").unwrap();
+        fs::create_dir_all(temp.path().join(".codex")).unwrap();
+        let env = DiscoveryEnv::isolated(temp.path());
+        (temp, env, verifier_path)
+    })
+}
+
+#[test]
+fn onboarding_with_every_coding_cli_installed_fits_the_worker_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_fixture_repo(&dir);
+    let (_, env, verifier) = hermetic_all_clis_env();
+
+    // Automatic selection: grok replaces cursor-agent, so codex 4 + agy 2 + grok 3.
+    let state = dir.path().join("state-auto");
+    fs::create_dir_all(&state).unwrap();
+    let profile = execute_onboard_in(&state, onboard_request(&repo, verifier, &[]), env)
+        .expect("onboard with every CLI installed");
+    assert_eq!(profile.workers.len(), 9);
+    for target in ["codex", "agy", "grok"] {
+        assert!(
+            profile
+                .workers
+                .iter()
+                .any(|w| w.preset.backend.target().contains(target)),
+            "no {target} worker"
+        );
+    }
+
+    // Every CLI asked for explicitly: cursor-agent takes the fast slot from codex, still 9.
+    let state = dir.path().join("state-explicit");
+    fs::create_dir_all(&state).unwrap();
+    let profile = execute_onboard_in(
+        &state,
+        onboard_request(&repo, verifier, &["cursor", "codex", "agy", "grok"]),
+        env,
+    )
+    .expect("onboard with every CLI requested");
+    assert_eq!(profile.workers.len(), 9);
+    assert!(profile.workers.len() <= clatterforge::workflow::MAX_WORKFLOW_WORKERS);
+}
+
 #[test]
 fn test_probe_environment_clean_repo() {
     let dir = tempfile::tempdir().unwrap();
@@ -1243,4 +1315,93 @@ fn test_detect_verifiers_excludes_tauri_bundle_when_dist_untracked() {
         vec!["test", "--locked", "--workspace", "--exclude", "sample-app"]
     );
     assert_eq!(verifiers[1].0.args, vec!["test", "--locked"]);
+}
+
+#[test]
+fn npm_verifier_with_a_lockfile_gets_install_then_build_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let npm = std::path::Path::new("C:/tools/npm.exe");
+    fs::write(
+        repo.join("package.json"),
+        r#"{"scripts":{"test":"vitest run","build":"turbo run build"}}"#,
+    )
+    .unwrap();
+    // No lockfile: nothing reproducible to install from.
+    assert!(clatterforge::onboard::detect_workspace_setup(repo, npm).is_none());
+
+    fs::write(repo.join("package-lock.json"), "{}").unwrap();
+    let setup = clatterforge::onboard::detect_workspace_setup(repo, npm).unwrap();
+    let argv: Vec<Vec<String>> = setup.steps.iter().map(|s| s.args.clone()).collect();
+    assert_eq!(
+        argv,
+        vec![
+            vec!["ci", "--prefer-offline", "--no-audit", "--no-fund"],
+            vec!["run", "build"],
+        ]
+    );
+    assert!(setup.steps.iter().all(|s| s.executable == npm));
+
+    // No build script: install only.
+    fs::write(
+        repo.join("package.json"),
+        r#"{"scripts":{"test":"vitest run"}}"#,
+    )
+    .unwrap();
+    let setup = clatterforge::onboard::detect_workspace_setup(repo, npm).unwrap();
+    assert_eq!(setup.steps.len(), 1);
+
+    // Another verifier never gets npm setup, lockfile or not.
+    assert!(
+        clatterforge::onboard::detect_workspace_setup(repo, std::path::Path::new("cargo.exe"))
+            .is_none()
+    );
+}
+
+#[test]
+fn onboarding_an_npm_repository_gives_every_worker_the_workspace_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_fixture_repo(&dir);
+    fs::write(
+        repo.join("package.json"),
+        r#"{"scripts":{"test":"vitest run","build":"tsc -b"}}"#,
+    )
+    .unwrap();
+    fs::write(repo.join("package-lock.json"), "{}").unwrap();
+    git(&repo, &["add", "."]).unwrap();
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "core.hooksPath=",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "npm",
+        ],
+    )
+    .unwrap();
+    let (_, env, verifier) = hermetic_all_clis_env();
+    let npm = verifier.with_file_name(format!("npm{}", std::env::consts::EXE_SUFFIX));
+    if !npm.exists() {
+        fs::copy(verifier, &npm).unwrap();
+    }
+    let state = dir.path().join("state-npm");
+    fs::create_dir_all(&state).unwrap();
+    let mut request = onboard_request(&repo, &npm, &[]);
+    request.verifier_args = vec!["test".into()];
+    let profile = execute_onboard_in(&state, request, env).expect("onboard npm repository");
+    for worker in &profile.workers {
+        let setup = worker
+            .preset
+            .workspace_setup
+            .as_ref()
+            .unwrap_or_else(|| panic!("{} has no workspace setup", worker.preset.name));
+        assert_eq!(setup.steps.len(), 2, "{}", worker.preset.name);
+    }
 }
