@@ -2701,14 +2701,16 @@ impl Agents {
 
     /// Makes sure the worktree's setup has completed before the worker starts. A marker
     /// under the state root, keyed by worktree path, records `started <digest>` before the
-    /// first step and `done <digest>` once every step passed. Worktree existence alone
-    /// proves nothing: a setup that failed or was interrupted leaves the worktree behind,
-    /// and a retry reuses it.
+    /// first step, `failed <digest>` when a step ended and its process tree was confirmed
+    /// stopped, and `done <digest>` once every step passed. Worktree existence alone proves
+    /// nothing: a setup that failed leaves the worktree behind, and a retry reuses it.
     ///
-    /// Setup reruns only where no worker can have run yet: a worktree this attempt
-    /// created, or one whose marker still says `started`. A worktree with no marker or a
-    /// marker for different setup steps may hold a worker's changes, which setup's
-    /// cleanup would revert, so it fails instead.
+    /// Setup reruns only where no worker can have run and no earlier setup can still be
+    /// running: a worktree this attempt created, or one whose marker says `failed`. A
+    /// `started` marker means the supervisor stopped mid-setup without confirming the
+    /// setup processes ended, and no marker or one for different steps may mean a worker's
+    /// changes are present, which setup's cleanup would revert. Both fail instead and need
+    /// a new worktree.
     fn ensure_workspace_setup(
         &self,
         id: &str,
@@ -2738,8 +2740,8 @@ impl Agents {
         if !created && state.as_deref() == Some(format!("done {digest}").as_str()) {
             return Ok(None);
         }
-        let interrupted = state.as_deref() == Some(format!("started {digest}").as_str());
-        if !created && !interrupted {
+        let failed_cleanly = state.as_deref() == Some(format!("failed {digest}").as_str());
+        if !created && !failed_cleanly {
             return Ok(Some((
                 AgentStatus::Failed,
                 "the existing worktree was not prepared with this workspace setup, may hold earlier work, or may still have a setup process that was never confirmed stopped; retry with a new worktree; the worker did not start".into(),
@@ -2749,7 +2751,11 @@ impl Agents {
         let timeout_ms = spec_setup.map_or(0, |setup| setup.timeout_ms);
         let attempt = task.attempt_history.len() + 1;
         match self.run_workspace_setup(id, task, timeout_ms, steps, directory, attempt) {
-            Ok(Some(failure)) => return Ok(Some(failure)),
+            Ok(Some(failure)) => {
+                // The step's process tree was confirmed stopped, so a retry may rerun setup.
+                fs::write(&marker, format!("failed {digest}"))?;
+                return Ok(Some(failure));
+            }
             Ok(None) => {}
             Err(error) => {
                 // The process tree may not be confirmed stopped, so no retry may start
@@ -4542,6 +4548,28 @@ gemini-4-argon-medium\tGemini 4 Argon (Medium)\n";
             .ensure_workspace_setup(&task.id, &task, false, &artifacts)
             .unwrap();
         assert!(again.is_none(), "{again:?}");
+        assert!(
+            !agents.routing(&task.id).unwrap()[before..]
+                .iter()
+                .any(|e| e.stage == "workspace_setup_launched")
+        );
+
+        // A supervisor that stopped mid-setup left `started`: nothing confirms the setup
+        // processes ended, so the reused worktree is blocked rather than set up again.
+        let marker = state
+            .join("workspace-setup")
+            .join(crate::digest(ws.to_string_lossy().as_bytes()));
+        let digest = crate::digest(
+            &serde_json::to_vec(task.assignment.workspace_setup.as_ref().unwrap()).unwrap(),
+        );
+        fs::write(&marker, format!("started {digest}")).unwrap();
+        let before = agents.routing(&task.id).unwrap().len();
+        let (status, reason) = agents
+            .ensure_workspace_setup(&task.id, &task, false, &artifacts)
+            .unwrap()
+            .expect("an interrupted setup must block the reused worktree");
+        assert_eq!(status, AgentStatus::Failed);
+        assert!(reason.contains("never confirmed stopped"), "{reason}");
         assert!(
             !agents.routing(&task.id).unwrap()[before..]
                 .iter()
