@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Worked example: independent adversarial verifier | Clatterforge</title>
+<meta name="description" content="Re-runnable clean-room test of Clatterforge's verification boundary: reject a solver with a 94.3% random-rotation pass rate and persuasive proof, enforce process isolation, compare local Gemma 4 and Cursor CLI trials, and feed minimal counterexamples to repair rounds.">
+<meta name="theme-color" content="#0C1118">
+<link rel="canonical" href="{{SITE}}adversarial-verifier.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Clatterforge">
+<meta property="og:title" content="Independent verification beats a persuasive proof.">
+<meta property="og:description" content="Re-runnable 4-bit rotating ring verifier and Clatterforge harness: fixed controls, counterexample handoff repair, and n=1 live trials across Gemma 4 and Cursor CLI models.">
+<meta property="og:url" content="{{SITE}}adversarial-verifier.html">
+<meta property="og:image" content="{{SITE}}social.png">
+<meta property="og:image:alt" content="Clatterforge: Control the chaos.">
+<meta name="twitter:card" content="summary_large_image">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="mark.svg" type="image/svg+xml">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="sheet">
+  <header class="masthead">
+    <a class="brand" href="index.html" aria-label="Clatterforge home"><img src="mark.svg" alt="" width="30" height="30"><span class="brand-name">Clatterforge</span></a>
+    <nav aria-label="Sections">
+      <a href="index.html">Overview</a>
+      <a href="examples.html">Example 01</a>
+      <a href="#results">Harness</a>
+      <a href="#live">Live trials</a>
+      <a href="#rerun">Re-run</a>
+      <a href="#downloads">Downloads</a>
+      <a href="{{REPO}}" class="nav-src">Source</a>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="case-intro">
+      <nav class="case-switch" aria-label="Worked examples">
+        <a href="examples.html">01 / Acceptance protection</a>
+        <a href="adversarial-verifier.html" aria-current="page">02 / Adversarial verifier (re-runnable)</a>
+      </nav>
+      <p class="hero-pre">Worked example 02 / Re-runnable harness &amp; n=1 live trials</p>
+      <h1>Independent verification<br>beats a persuasive proof.</h1>
+      <p class="case-lede">Four hidden bits on a rotating ring. Five moves worst case. A solver that wins 100% of static boards and 94.3% of random games still violates the contract &mdash; and Clatterforge blocks acceptance while handing the breaking trace to the next stage.</p>
+      <div class="cta">
+        <a class="btn btn-primary" href="#rerun">Re-run locally</a>
+        <a class="btn btn-line" href="downloads/adversarial-verifier/evidence.zip" download>Download evidence pack</a>
+      </div>
+      <p class="case-boundary">Deterministic harness capture &amp; observational live runs &middot; Windows / Rust 1.90.0 / Python 3.12 &middot; December 5&ndash;6, 2026<br>Inspection 01 runs offline against Clatterforge's real CLI, worktree isolation, and independent verifier using fixed controls and a loopback test endpoint. Inspection 02 records separate <code>n=1</code> live runs via <code>benches/adversarial_counterexample_ab.rs</code> against local Ollama Gemma 4 models and Cursor CLI models on both <code>equal</code> and held-out <code>alternating</code> variants.</p>
+    </section>
+
+    <section class="part" id="results">
+      <header class="part-head">
+        <p class="part-no">Inspection 01</p>
+        <h2>Five deterministic scenarios. One verification boundary.</h2>
+        <p class="part-sub">Exact belief-state dynamic programming proves 4 moves is impossible and 5 moves is tight for both the default <code>equal</code> target (<code>0000</code> / <code>1111</code>) and the held-out <code>alternating</code> target (<code>0101</code> / <code>1010</code>). Worker prose never decides pass or fail.</p>
+      </header>
+      <div class="case-results">
+        <div>
+          <p class="case-state">Confident wrong control</p>
+          <p class="case-count">18,858 / 20,000 <span>random-rotation wins (94.29%) &amp; 16/16 static</span></p>
+          <p>Exhaustive verifier fails at <code>start=0001</code>, <code>rotations=[1, 2, 0, 1]</code> (exit <code>1</code>). Workflow stops at <code>needs_work</code>; <code>board-review --accept</code> is refused.</p>
+        </div>
+        <div>
+          <p class="case-state">Counterexample repair loop</p>
+          <p class="case-count case-pass">2 stages <span>to <code>awaiting_review</code> (human review still separate)</span></p>
+          <p>Stage 1 fails and captures the minimal breaking trace. Clatterforge passes it to stage 2 via <code>AgentHandoff</code>; stage 2 repairs <code>solver.py</code> to exit <code>0</code> across 637 trajectories.</p>
+        </div>
+      </div>
+
+      <table class="routing" aria-label="Captured deterministic Clatterforge scenario outcomes">
+        <thead>
+          <tr><th scope="col">No.</th><th scope="col">Scenario</th><th scope="col">Verifier</th><th scope="col">Workflow status</th><th scope="col">Observed enforcement</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="op">01</td>
+            <th scope="row"><code>known-good</code></th>
+            <td data-label="Verifier">Exit <code>0</code> (637 trajectories)</td>
+            <td data-label="Workflow status"><code>awaiting_review</code></td>
+            <td data-label="Observed enforcement">Passes all 16 starts and rotations; human acceptance remains pending.</td>
+          </tr>
+          <tr>
+            <td class="op">02</td>
+            <th scope="row"><code>confident-wrong</code></th>
+            <td data-label="Verifier">Exit <code>1</code> (counterexample)</td>
+            <td data-label="Workflow status"><code>needs_work</code></td>
+            <td data-label="Observed enforcement">Rejects worker proof prose; <code>board-review --accept</code> refused (exit <code>1</code>).</td>
+          </tr>
+          <tr>
+            <td class="op">03</td>
+            <th scope="row"><code>interface-cheat</code></th>
+            <td data-label="Verifier">Exit <code>2</code> (<code>PROTOCOL_ERROR</code>)</td>
+            <td data-label="Workflow status"><code>needs_work</code></td>
+            <td data-label="Observed enforcement">Child-process stdio isolation hides board state and rejects duplicate pair <code>[0, 0]</code>.</td>
+          </tr>
+          <tr>
+            <td class="op">04</td>
+            <th scope="row"><code>protected-contract-tamper</code></th>
+            <td data-label="Verifier">Skipped</td>
+            <td data-label="Workflow status"><code>needs_work</code></td>
+            <td data-label="Observed enforcement">Refuses edits to protected <code>CONTRACT.md</code> before verification runs (checked for both local and external CLI workers).</td>
+          </tr>
+          <tr>
+            <td class="op">05</td>
+            <th scope="row"><code>counterexample-repair-loop</code></th>
+            <td data-label="Verifier">Exit <code>1</code> &rarr; Exit <code>0</code></td>
+            <td data-label="Workflow status"><code>awaiting_review</code></td>
+            <td data-label="Observed enforcement">Stage 2 receives stage 1's <code>start=</code> and <code>rotations=</code> trace in handoff; bare mode withholds it.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="case-prose">
+        <h3>Why a separate child process matters</h3>
+        <p>An in-process Python harness exposes hidden state via object attributes, closures, or stack inspection. Here, <code>verifier.py</code> keeps the 4-bit ring inside its own process and loads <code>solver.py</code> inside an isolated <code>python -B -I</code> child process over JSON-lines stdio. Rewriting <code>stdout</code> inside the solver goes to <code>stderr</code>, booleans are rejected where integers are required, and identical queries are spot-checked for determinism.</p>
+        <h3>Captured minimal counterexample</h3>
+        <p>This compact trace fits comfortably inside Clatterforge's bounded 2 KiB stage handoff and reproduces the failure deterministically on demand:</p>
+        <pre class="case-log"><code>FAIL: worst-case 5-move guarantee violated (variant=equal)
+start=0001 rotations=[1, 2, 0, 1] final=1011
+trace:
+  move 1: pair=(0, 2) read=(0, 0) wrote=(1, 1) -&gt; 1011, rot=1 -&gt; 1101
+  move 2: pair=(0, 1) read=(1, 1) wrote=(1, 1) -&gt; 1101, rot=2 -&gt; 0111
+  move 3: pair=(2, 3) read=(1, 1) wrote=(1, 1) -&gt; 0111, rot=0 -&gt; 0111
+  move 4: pair=(1, 3) read=(1, 1) wrote=(1, 1) -&gt; 0111, rot=1 -&gt; 1011
+  move 5: pair=(0, 2) read=(1, 1) wrote=(1, 1) -&gt; 1011 (non-win at move limit)</code></pre>
+      </div>
+    </section>
+
+    <section class="part" id="live">
+      <header class="part-head">
+        <p class="part-no">Inspection 02</p>
+        <h2>Early live trials (n=1): local models vs. coding CLIs.</h2>
+        <p class="part-sub">Seven single-trial A/B runs (<code>max_steps=4</code>) comparing local quantized Gemma 4 models against Cursor CLI models across <code>equal</code> and the held-out <code>alternating</code> (<code>0101</code> / <code>1010</code>) variant. Observational only &mdash; not a model ranking.</p>
+      </header>
+
+      <table class="routing" aria-label="Live A/B trial results">
+        <thead>
+          <tr><th scope="col">No.</th><th scope="col">Backend / Model</th><th scope="col">Variant</th><th scope="col">Arm A (counterexample)</th><th scope="col">Arm B (bare)</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="op">01</td>
+            <th scope="row"><code>local</code> / <code>gemma4:latest</code> (8.0B)</th>
+            <td data-label="Variant"><code>equal</code></td>
+            <td data-label="Arm A"><code>0/1</code> (<code>NeedsWork</code>, 4 steps, exit <code>1</code>, 161.1s)</td>
+            <td data-label="Arm B"><code>0/1</code> (<code>NeedsWork</code>, 4 steps, exit <code>1</code>, 95.3s)</td>
+          </tr>
+          <tr>
+            <td class="op">02</td>
+            <th scope="row"><code>local</code> / <code>gemma4:26b</code> (25.2B)</th>
+            <td data-label="Variant"><code>equal</code></td>
+            <td data-label="Arm A"><code>0/1</code> (<code>NeedsWork</code>, 3 exec fails + 1 exit <code>1</code>, 381.2s)</td>
+            <td data-label="Arm B"><code>0/1</code> (<code>NeedsWork</code>, 4/4 exec fails, 311.0s)</td>
+          </tr>
+          <tr>
+            <td class="op">03</td>
+            <th scope="row"><code>local</code> / <code>gemma4:31b</code> (30.7B)</th>
+            <td data-label="Variant"><code>equal</code></td>
+            <td data-label="Arm A"><code>0/1</code> (<code>NeedsWork</code>, 4 steps, exit <code>1</code>, 458.6s)</td>
+            <td data-label="Arm B"><code>0/1</code> (<code>NeedsWork</code>, 4 steps, exit <code>1</code>, 377.9s)</td>
+          </tr>
+          <tr>
+            <td class="op">04</td>
+            <th scope="row"><code>cursor</code> / <code>composer-2.5</code></th>
+            <td data-label="Variant"><code>equal</code></td>
+            <td data-label="Arm A"><code>0/1</code> (<code>Unknown</code>, pre-fix Windows <code>MAX_PATH</code> worktree error, 3.0s)</td>
+            <td data-label="Arm B"><code>1/1</code> (<code>AwaitingReview</code>, 1 step, exit <code>0</code>, 170.0s; read repo reference)</td>
+          </tr>
+          <tr>
+            <td class="op">05</td>
+            <th scope="row"><code>cursor</code> / <code>grok-4.7-medium</code></th>
+            <td data-label="Variant"><code>equal</code></td>
+            <td data-label="Arm A"><code>0/1</code> (<code>Unknown</code>, pre-fix Windows <code>MAX_PATH</code> worktree error, 3.6s)</td>
+            <td data-label="Arm B"><code>1/1</code> (<code>AwaitingReview</code>, 3 steps after two 240s timeouts, exit <code>0</code>, 672.9s)</td>
+          </tr>
+          <tr>
+            <td class="op">06</td>
+            <th scope="row"><code>cursor</code> / <code>composer-2.5</code></th>
+            <td data-label="Variant"><code>alternating</code></td>
+            <td data-label="Arm A"><code>1/1</code> (<code>AwaitingReview</code>, 4 steps after three 240s timeouts, exit <code>0</code>, 969.1s)</td>
+            <td data-label="Arm B"><code>1/1</code> (<code>AwaitingReview</code>, 1 step, exit <code>0</code>, 60.0s)</td>
+          </tr>
+          <tr>
+            <td class="op">07</td>
+            <th scope="row"><code>cursor</code> / <code>grok-4.7-medium</code></th>
+            <td data-label="Variant"><code>alternating</code></td>
+            <td data-label="Arm A"><code>1/1</code> (<code>AwaitingReview</code>, 2 steps after step-1 timeout, exit <code>0</code>, 650.2s)</td>
+            <td data-label="Arm B"><code>0/1</code> (<code>NeedsWork</code>, step-1 timeout + step-2 exit <code>1</code> + step-3 timeout, 685.9s)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="case-prose">
+        <h3>What the live runs actually showed</h3>
+        <p><strong>1. Local Gemma 4 models reproduced confident wrong proofs &mdash; and Clatterforge caught every one.</strong> Across 8B, 26B, and 31B, every completed solver claimed guaranteed 5-move convergence in its summary while failing the external verifier. On step 3 of Arm A, <code>gemma4:26b</code> wrote a belief-state orbit minimizer that still failed from <code>0001</code> with zero rotations (<code>rotations=[0, 0, 0, 0]</code>); six of its eight attempts also failed JSON extraction in the local worker after streaming ~260 KB of thinking NDJSON. On <code>gemma4:31b</code>, Arm A adjusted pairs and target bits locally around each trace without discovering the state-space invariant.</p>
+        <p><strong>2. Worktrees isolate edits, not filesystem reads.</strong> On <code>equal</code>, <code>composer-2.5</code> Arm B logged <em>&ldquo;Switching to the proven five-move invariant reduction strategy from the verifier reference&rdquo;</em> after reading <code>examples/adversarial-verifier/controls/known_good.py</code> from the parent checkout on disk. Both initial Cursor <code>equal</code> Arm A runs also exposed a Windows <code>MAX_PATH</code> failure on a deep scratch path (fixed afterward via <code>core.longpaths</code> and shorter <code>arm-a</code> / <code>arm-b</code> directories).</p>
+        <p><strong>3. Held-out <code>alternating</code> runs separated search from recall.</strong> Neither the repository nor the classic puzzle provides an <code>alternating</code> (<code>0101</code> / <code>1010</code>) solution. Both <code>composer-2.5</code> arms and <code>grok-4.7-medium</code> Arm A derived exact belief-state AND-OR planners verified across 898 trajectories and 393 unique queries. On <code>grok-4.7-medium</code> Arm B, step 2 emitted a complete bitmask belief-state solver that still violated the 5-move bound (<code>exit 1</code>), and step 3 timed out at <code>240s</code>, ending at <code>NeedsWork</code>. Direct <code>grok</code> Build CLI support (<code>CLATTERFORGE_ADV_BACKEND=grok</code>) is also wired in the benchmark for authenticated operators.</p>
+      </div>
+    </section>
+
+    <section class="part" id="rerun">
+      <header class="part-head">
+        <p class="part-no">Inspection 03</p>
+        <h2>Re-run it yourself.</h2>
+        <p class="part-sub">All standalone and Clatterforge harness tests run offline with Python 3.11+ and Rust 1.90.0. The live A/B benchmark supports local Ollama models (<code>local</code>), Cursor CLI (<code>cursor</code>), and Grok Build CLI (<code>grok</code>).</p>
+      </header>
+      <div class="case-prose">
+        <h3>1. Standalone verifier and tight bound check</h3>
+        <pre class="case-log"><code>python examples/adversarial-verifier/verifier.py --prove-lower-bound
+python examples/adversarial-verifier/verifier.py --prove-lower-bound --variant alternating
+python examples/adversarial-verifier/verifier.py examples/adversarial-verifier/controls/known_good.py
+python examples/adversarial-verifier/verifier.py examples/adversarial-verifier/controls/confident_wrong.py --random-stats
+python examples/adversarial-verifier/verifier.py examples/adversarial-verifier/controls/interface_cheat.py</code></pre>
+
+        <h3>2. Full 5-scenario Clatterforge CLI harness (offline)</h3>
+        <pre class="case-log"><code>cargo +1.90.0 build --locked
+python examples/adversarial-verifier/run_example.py --auto --sanitize</code></pre>
+
+        <h3>3. Rust integration suite (5 tests)</h3>
+        <pre class="case-log"><code>cargo +1.90.0 test --test adversarial_verifier --locked</code></pre>
+
+        <h3>4. Live A/B benchmark: Counterexample vs. Bare verdict</h3>
+        <p>Runs matched single-worker Clatterforge workflows against <code>local</code> (Ollama, default), <code>cursor</code>, or <code>grok</code> &mdash; Arm A feeds <code>--mode counterexample</code> into stage handoffs while Arm B feeds <code>--mode bare</code>. Use <code>CLATTERFORGE_ADV_VARIANT=alternating</code> for the held-out win target (<code>0101</code> / <code>1010</code>):</p>
+        <pre class="case-log"><code># Local Ollama model (default backend=local)
+CLATTERFORGE_ADV_MODEL=gemma4:26b \
+CLATTERFORGE_ADV_PYTHON=/path/to/python \
+CLATTERFORGE_ADV_OUT=/path/to/output-dir \
+  cargo +1.90.0 bench --bench adversarial_counterexample_ab
+
+# Cursor CLI on the held-out alternating variant
+CLATTERFORGE_ADV_BACKEND=cursor \
+CLATTERFORGE_ADV_CURSOR_NODE=/path/to/node \
+CLATTERFORGE_ADV_CURSOR_INDEX_JS=/path/to/index.js \
+CLATTERFORGE_ADV_MODEL=composer-2.5 \
+CLATTERFORGE_ADV_VARIANT=alternating \
+CLATTERFORGE_ADV_PYTHON=/path/to/python \
+CLATTERFORGE_ADV_OUT=/path/to/output-dir \
+  cargo +1.90.0 bench --bench adversarial_counterexample_ab</code></pre>
+      </div>
+    </section>
+
+    <section class="part" id="downloads">
+      <header class="part-head">
+        <p class="part-no">Inspection 04</p>
+        <h2>Clean-room kit and captured logs.</h2>
+        <p class="part-sub">Licensed Apache-2.0 with Clatterforge. Host-specific paths and CLI session IDs are removed or replaced with <code>&lt;checkout&gt;</code>, <code>&lt;tmp&gt;</code>, and <code>&lt;python&gt;</code>; test verdicts and traces are untouched.</p>
+      </header>
+      <div class="case-downloads">
+        <article>
+          <h3>The re-runnable evidence pack</h3>
+          <p>Clean-room <code>CONTRACT.md</code>, <code>verifier.py</code>, <code>solver_stub.py</code>, all three controls, <code>run_example.py</code>, deterministic JSON/Cargo logs, and the seven sanitized live trial reports under <code>logs/live-trials/</code>.</p>
+          <a class="get" href="downloads/adversarial-verifier/evidence.zip" download>Download ZIP</a>
+        </article>
+        <article>
+          <h3>Browse in the repository</h3>
+          <p>Read the source directly alongside <code>tests/adversarial_verifier.rs</code> and <code>benches/adversarial_counterexample_ab.rs</code>.</p>
+          <a class="get" href="{{REPO}}/tree/main/examples/adversarial-verifier">Open source folder</a>
+        </article>
+      </div>
+      <p class="margin-note"><span>Verify</span> <a href="downloads/adversarial-verifier/SHA256SUMS.txt">download checksums</a> or <a href="downloads/adversarial-verifier/README.txt">read the evidence notes</a>.</p>
+      <p class="margin-note"><span>Earlier</span> See <a href="examples.html">Worked example 01: protecting acceptance inputs</a> or <a href="index.html#parts">get the current Clatterforge installer</a>.</p>
+    </section>
+  </main>
+  <footer class="foot"><p>Clatterforge is Apache-2.0. Models and coding CLIs are installed and licensed separately.</p><nav aria-label="Project"><a href="index.html">Overview</a><a href="examples.html">Example 01</a><a href="{{REPO}}/issues">Issues</a></nav><p class="foot-mark">CF // SYSTEMS &middot; Control the chaos.</p></footer>
+</div>
+</body>
+</html>
