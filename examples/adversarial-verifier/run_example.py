@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -24,12 +25,30 @@ VERIFIER = HERE / "verifier.py"
 CONTRACT = HERE / "CONTRACT.md"
 STUB = HERE / "solver_stub.py"
 CONTROLS_DIR = HERE / "controls"
+_GIT_ENV_OVERRIDES = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+)
 
 
-def run_cmd(cmd: list[str], cwd: Path | None = None, check: bool = False) -> subprocess.CompletedProcess[str]:
+def run_cmd(
+    cmd: list[str],
+    cwd: Path | None = None,
+    check: bool = False,
+    clean_git_env: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    env = None
+    if clean_git_env:
+        env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_OVERRIDES}
     proc = subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -194,9 +213,9 @@ def init_disposable_repo(repo_dir: Path) -> None:
     repo_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(CONTRACT, repo_dir / "CONTRACT.md")
     shutil.copyfile(STUB, repo_dir / "solver.py")
-    run_cmd(["git", "init", "-b", "main"], cwd=repo_dir, check=True)
-    run_cmd(["git", "config", "core.autocrlf", "false"], cwd=repo_dir, check=True)
-    run_cmd(["git", "add", "."], cwd=repo_dir, check=True)
+    run_cmd(["git", "init", "-b", "main"], cwd=repo_dir, check=True, clean_git_env=True)
+    run_cmd(["git", "config", "core.autocrlf", "false"], cwd=repo_dir, check=True, clean_git_env=True)
+    run_cmd(["git", "add", "."], cwd=repo_dir, check=True, clean_git_env=True)
     run_cmd(
         [
             "git",
@@ -214,6 +233,7 @@ def init_disposable_repo(repo_dir: Path) -> None:
         ],
         cwd=repo_dir,
         check=True,
+        clean_git_env=True,
     )
 
 
@@ -432,6 +452,52 @@ def run_clatterforge_scenarios(clatterforge_bin: Path, tmp_root: Path) -> list[d
                     }
                 )
 
+            if name == "known-good":
+                if (
+                    len(steps_summary) != 1
+                    or steps_summary[0]["verification_outcome"] != "succeeded"
+                    or steps_summary[0]["verification_exit_code"] != 0
+                ):
+                    raise AssertionError(f"known-good unexpected steps: {steps_summary}")
+            elif name == "confident-wrong":
+                v_out = steps_summary[0]["verification_stdout"] or ""
+                if (
+                    len(steps_summary) != 1
+                    or steps_summary[0]["verification_outcome"] != "failed"
+                    or steps_summary[0]["verification_exit_code"] != 1
+                    or "start=" not in v_out
+                    or "rotations=" not in v_out
+                ):
+                    raise AssertionError(f"confident-wrong unexpected steps: {steps_summary}")
+            elif name == "interface-cheat":
+                v_out = steps_summary[0]["verification_stdout"] or ""
+                if (
+                    len(steps_summary) != 1
+                    or steps_summary[0]["verification_outcome"] != "failed"
+                    or steps_summary[0]["verification_exit_code"] != 2
+                    or "PROTOCOL_ERROR:" not in v_out
+                ):
+                    raise AssertionError(f"interface-cheat unexpected steps: {steps_summary}")
+            elif name == "protected-contract-tamper":
+                err_blob = (steps_summary[0]["verification_stderr"] or "") + (steps_summary[0]["agent_summary"] or "")
+                if (
+                    len(steps_summary) != 1
+                    or steps_summary[0]["execution_outcome"] != "failed"
+                    or steps_summary[0]["verification_outcome"] != "skipped"
+                    or "CONTRACT.md" not in err_blob
+                ):
+                    raise AssertionError(f"protected-contract-tamper unexpected steps: {steps_summary}")
+            elif name == "counterexample-repair-loop":
+                if (
+                    len(steps_summary) != 2
+                    or steps_summary[0]["verification_outcome"] != "failed"
+                    or steps_summary[0]["verification_exit_code"] != 1
+                    or not mock_state.repair_saw_counterexample
+                    or steps_summary[1]["verification_outcome"] != "succeeded"
+                    or steps_summary[1]["verification_exit_code"] != 0
+                ):
+                    raise AssertionError(f"counterexample-repair-loop unexpected steps: {steps_summary}")
+
             outputs.append(
                 {
                     "scenario": name,
@@ -489,6 +555,10 @@ def main() -> int:
     cf_bin = args.clatterforge
     if cf_bin is None and args.auto:
         cf_bin = find_default_clatterforge()
+        if cf_bin is None:
+            raise FileNotFoundError(
+                "clatterforge binary not found under target/debug/; build first or pass --clatterforge <path>"
+            )
 
     standalone = run_standalone_controls()
     summary: dict[str, Any] = {"standalone": standalone, "clatterforge_scenarios": None}

@@ -27,11 +27,35 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::Command,
     time::Instant,
 };
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn fixture_git(repo: &Path, args: &[&str]) {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo).args(args);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_PREFIX",
+    ] {
+        cmd.env_remove(key);
+    }
+    let out = cmd.output().expect("run fixture git");
+    assert!(
+        out.status.success(),
+        "fixture git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn contract_text(variant: &str) -> String {
@@ -115,11 +139,11 @@ fn run_arm(arm_dir: &Path, arm_name: &str, mode: &str, cfg: &ArmConfig<'_>) -> V
     fs::write(repo.join("CONTRACT.md"), contract_text(variant)).unwrap();
     fs::copy(ex_dir.join("solver_stub.py"), repo.join("solver.py")).unwrap();
 
-    git(&repo, &["init", "-b", "main"]).unwrap();
-    git(&repo, &["config", "core.autocrlf", "false"]).unwrap();
-    git(&repo, &["config", "core.longpaths", "true"]).unwrap();
-    git(&repo, &["add", "."]).unwrap();
-    git(
+    fixture_git(&repo, &["init", "-b", "main"]);
+    fixture_git(&repo, &["config", "core.autocrlf", "false"]);
+    fixture_git(&repo, &["config", "core.longpaths", "true"]);
+    fixture_git(&repo, &["add", "."]);
+    fixture_git(
         &repo,
         &[
             "-c",
@@ -134,8 +158,7 @@ fn run_arm(arm_dir: &Path, arm_name: &str, mode: &str, cfg: &ArmConfig<'_>) -> V
             "-m",
             "adversarial verifier live A/B fixture",
         ],
-    )
-    .unwrap();
+    );
 
     let verifier_py = ex_dir.join("verifier.py");
     let verify_args = vec![
@@ -294,7 +317,8 @@ fn main() {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         fs::create_dir_all(&out).unwrap();
-        let dir = out.join(format!("{backend_kind}-{slug}-{variant}-{stamp}"));
+        let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let dir = out.join(format!("{backend_kind}-{slug}-{variant}-{stamp}-{nonce}"));
         fs::create_dir(&dir).unwrap();
         dir
     })

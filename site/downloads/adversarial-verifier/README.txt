@@ -5,6 +5,13 @@ This is a clean-room, re-runnable independent-verification fixture modeled on th
 4-bit rotating ring worst-case guarantee problem (5 moves across all 16 starts
 and all 4 adversarial rotations per non-winning move).
 
+Quick re-run:
+- From source checkout (builds target/debug/clatterforge):
+    cargo +1.90.0 build --locked
+    python examples/adversarial-verifier/run_example.py --auto --sanitize
+- From this extracted ZIP directory (pass binary path explicitly):
+    python run_example.py --clatterforge /path/to/clatterforge --sanitize
+
 1. Standalone verifier & lower-bound checks:
 - Exact belief-state DP (equal): budget_4_solvable=False, budget_5_solvable=True
 - Exact belief-state DP (alternating, held-out): budget_4_solvable=False, budget_5_solvable=True
@@ -23,8 +30,8 @@ and all 4 adversarial rotations per non-winning move).
   start= and rotations= counterexample trace and repaired solver.py to exit 0)
 
 3. Rust integration suite (cargo +1.90.0 test --test adversarial_verifier --locked):
-- 5 passed, 0 failed (includes external CLI on-disk CONTRACT.md tamper rejection and
-  A/B handoff verification showing bare mode withholds start=/rotations=).
+- 5 passed, 0 failed (includes separate caller-frame isolation check, external CLI on-disk
+  CONTRACT.md tamper rejection, and A/B handoff verification showing bare mode withholds start=/rotations=).
 
 4. Observational live A/B trials (n=1, max_steps=4, logs/live-trials/*.json):
 - local / gemma4:latest (equal): counterexample 0/1 (NeedsWork), bare 0/1 (NeedsWork)
