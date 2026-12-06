@@ -1766,6 +1766,11 @@ pub struct AgentAssignment {
     pub handoff: Option<AgentHandoff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_workspace: Option<crate::workflow_workspace::SharedWorkspace>,
+    /// `spec.workspace_setup` with each executable pinned by path and hash when the
+    /// assignment was created, so the approval digest covers the exact binaries and a
+    /// setup step never launches one that changed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_setup: Option<Vec<PinnedCommand>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2237,9 +2242,19 @@ impl Agents {
             "verifier resolves to a different executable name; pin the concrete native executable to preserve argv[0] dispatch"
         );
         verifier.validate()?;
-        if let Some(setup) = &spec.workspace_setup {
-            setup.validate()?;
-        }
+        let workspace_setup = match &spec.workspace_setup {
+            Some(setup) => {
+                setup.validate()?;
+                Some(
+                    setup
+                        .steps
+                        .iter()
+                        .map(SetupStep::pinned)
+                        .collect::<Result<Vec<_>>>()?,
+                )
+            }
+            None => None,
+        };
         let repo = Repository::inspect(&spec.repository)?;
         ensure!(
             !self.root.starts_with(&repo.checkout) && !self.root.starts_with(&repo.common_dir),
@@ -2273,6 +2288,7 @@ impl Agents {
                 verifier,
                 handoff,
                 shared_workspace,
+                workspace_setup,
             },
             approval: None,
             owner: None,
@@ -2683,19 +2699,83 @@ impl Agents {
             .map(|(backend, model, effort, _, _)| (backend, model, effort))
     }
 
-    /// Runs each setup step in the new worktree under one budget. Returns the failure to
-    /// record, or `None` when every step exited zero. Logs stay under `setup-<n>.*`.
+    /// Makes sure the worktree's setup has completed before the worker starts. A marker
+    /// under the state root, keyed by worktree path, records `started <digest>` before the
+    /// first step and `done <digest>` once every step passed. Worktree existence alone
+    /// proves nothing: a setup that failed or was interrupted leaves the worktree behind,
+    /// and a retry reuses it.
+    ///
+    /// Setup reruns only where no worker can have run yet: a worktree this attempt
+    /// created, or one whose marker still says `started`. A worktree with no marker or a
+    /// marker for different setup steps may hold a worker's changes, which setup's
+    /// cleanup would revert, so it fails instead.
+    fn ensure_workspace_setup(
+        &self,
+        id: &str,
+        task: &AgentTask,
+        created: bool,
+        directory: &Path,
+    ) -> Result<Option<(AgentStatus, String)>> {
+        let spec_setup = task.assignment.spec.workspace_setup.as_ref();
+        let steps = match (spec_setup, task.assignment.workspace_setup.as_deref()) {
+            (None, _) => return Ok(None),
+            (Some(setup), Some(steps)) if steps.len() == setup.steps.len() => steps,
+            (Some(_), _) => {
+                return Ok(Some((
+                    AgentStatus::Failed,
+                    "workspace setup has no pinned executables in the approved assignment; create the assignment again".into(),
+                )));
+            }
+        };
+        let digest = crate::digest(&serde_json::to_vec(steps)?);
+        let markers = self.root.join("workspace-setup");
+        fs::create_dir_all(&markers)?;
+        let marker = markers.join(crate::digest(
+            task.assignment.workspace.to_string_lossy().as_bytes(),
+        ));
+        let state = fs::read_to_string(&marker).ok();
+        if state.as_deref() == Some(format!("done {digest}").as_str()) {
+            return Ok(None);
+        }
+        let interrupted = state.as_deref() == Some(format!("started {digest}").as_str());
+        if !created && !interrupted {
+            return Ok(Some((
+                AgentStatus::Failed,
+                "the existing worktree was not prepared with this workspace setup and may hold earlier work; retry with a new worktree; the worker did not start".into(),
+            )));
+        }
+        fs::write(&marker, format!("started {digest}"))?;
+        let timeout_ms = spec_setup.map_or(0, |setup| setup.timeout_ms);
+        if let Some(failure) = self.run_workspace_setup(id, task, timeout_ms, steps, directory)? {
+            return Ok(Some(failure));
+        }
+        fs::write(&marker, format!("done {digest}"))?;
+        Ok(None)
+    }
+
+    /// Runs each pinned setup step in the worktree under one budget. Returns the status and
+    /// failure to record, or `None` when every step exited zero. Logs stay under
+    /// `setup-<n>.*`. Files a handoff wrote are inherited state: setup neither reverts them
+    /// nor counts them as its own output, and any change setup makes to one is undone.
     fn run_workspace_setup(
         &self,
         id: &str,
         task: &AgentTask,
-        setup: &WorkspaceSetup,
+        timeout_ms: u64,
+        steps: &[PinnedCommand],
         directory: &Path,
-    ) -> Result<Option<String>> {
-        let deadline =
-            std::time::Instant::now() + std::time::Duration::from_millis(setup.timeout_ms);
-        for (index, step) in setup.steps.iter().enumerate() {
-            let pinned = step.pinned()?;
+    ) -> Result<Option<(AgentStatus, String)>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        for (index, pinned) in steps.iter().enumerate() {
+            if let Err(error) = pinned.validate() {
+                return Ok(Some((
+                    AgentStatus::Failed,
+                    format!(
+                        "workspace setup step {} no longer matches its approved executable: {error:#}; the worker did not start",
+                        index + 1
+                    ),
+                )));
+            }
             let mut command = Command::new(&pinned.executable.path);
             crate::agentlet::configure_environment_with(
                 &mut command,
@@ -2714,10 +2794,12 @@ impl Agents {
                 .saturating_duration_since(std::time::Instant::now())
                 .as_millis() as u64;
             if remaining == 0 {
-                return Ok(Some(format!(
-                    "workspace setup ran out of its {} ms budget before step {}",
-                    setup.timeout_ms,
-                    index + 1
+                return Ok(Some((
+                    AgentStatus::Failed,
+                    format!(
+                        "workspace setup ran out of its {timeout_ms} ms budget before step {}",
+                        index + 1
+                    ),
                 )));
             }
             let handle = OwnedProcess::spawn(
@@ -2750,6 +2832,11 @@ impl Agents {
                 &phase,
             )?;
             if receipt.outcome != "succeeded" {
+                let status = match receipt.outcome.as_str() {
+                    "cancelled" => AgentStatus::Cancelled,
+                    "timed_out" | "failed" => AgentStatus::Failed,
+                    _ => AgentStatus::Unknown,
+                };
                 let stderr = fs::read_to_string(directory.join(format!("{phase}.stderr.log")))
                     .unwrap_or_default();
                 let tail: String = stderr
@@ -2761,13 +2848,16 @@ impl Agents {
                     .rev()
                     .collect::<Vec<_>>()
                     .join("\n");
-                return Ok(Some(format!(
-                    "workspace setup step {} `{}` {} (exit {:?}); the worker did not start. {}",
-                    index + 1,
-                    pinned.argv().join(" "),
-                    receipt.outcome,
-                    receipt.exit_code,
-                    tail.trim()
+                return Ok(Some((
+                    status,
+                    format!(
+                        "workspace setup step {} `{}` {} (exit {:?}); the worker did not start. {}",
+                        index + 1,
+                        pinned.argv().join(" "),
+                        receipt.outcome,
+                        receipt.exit_code,
+                        tail.trim()
+                    ),
                 )));
             }
         }
@@ -2775,6 +2865,12 @@ impl Agents {
         // regenerates a committed `next-env.d.ts`) would otherwise reach review as a change
         // outside the approved files that the worker never made.
         let workspace = &task.assignment.workspace;
+        let inherited = task
+            .assignment
+            .handoff
+            .as_ref()
+            .map(|h| &h.files)
+            .filter(|files| !files.is_empty());
         let status = git(
             workspace,
             &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
@@ -2783,6 +2879,9 @@ impl Agents {
         let mut added = Vec::new();
         for entry in status.split(|b| *b == 0).filter(|e| e.len() > 3) {
             let path = String::from_utf8_lossy(&entry[3..]).into_owned();
+            if inherited.is_some_and(|files| files.contains_key(&path)) {
+                continue;
+            }
             if entry.starts_with(b"??") {
                 added.push(path);
             } else {
@@ -2790,15 +2889,38 @@ impl Agents {
             }
         }
         if !added.is_empty() {
-            return Ok(Some(format!(
-                "workspace setup created files Git does not ignore: {}; ignore them in the repository or change the setup; the worker did not start",
-                added.join(", ")
+            return Ok(Some((
+                AgentStatus::Failed,
+                format!(
+                    "workspace setup created files Git does not ignore: {}; ignore them in the repository or change the setup; the worker did not start",
+                    added.join(", ")
+                ),
             )));
         }
         if !restored.is_empty() {
             let mut args = vec!["checkout", "HEAD", "--"];
             args.extend(restored.iter().map(String::as_str));
             git(workspace, &args)?;
+        }
+        if let Some(files) = inherited {
+            for (path, contents) in files {
+                let file = safe_file(workspace, path)?;
+                match contents {
+                    Some(contents)
+                        if fs::read(&file).ok().as_deref() != Some(contents.as_bytes()) =>
+                    {
+                        fs::write(&file, contents)?;
+                        restored.push(path.clone());
+                    }
+                    None if file.exists() => {
+                        fs::remove_file(&file)?;
+                        restored.push(path.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !restored.is_empty() {
             self.routing_note(
                 id,
                 "workspace_setup_restored_tracked_files",
@@ -3150,11 +3272,10 @@ impl Agents {
         )?;
         let directory = self.root.join("agent-artifacts").join(id);
         fs::create_dir_all(&directory)?;
-        if created
-            && let Some(setup) = &task.assignment.spec.workspace_setup
-            && let Some(failure) = self.run_workspace_setup(id, &task, setup, &directory)?
+        if let Some((status, failure)) =
+            self.ensure_workspace_setup(id, &task, created, &directory)?
         {
-            return self.finish(id, AgentStatus::Failed, Some(failure));
+            return self.finish(id, status, Some(failure));
         }
         let task = if task
             .assignment
@@ -4296,6 +4417,122 @@ gemini-4-argon-medium\tGemini 4 Argon (Medium)\n";
         );
         let detail2 = crate::board::agent_detail(&reset, None).unwrap();
         assert_eq!(detail2.attempts.len(), 1);
+    }
+
+    #[test]
+    fn workspace_setup_keeps_handoff_files_and_runs_once_per_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        git(&repo, &["init", "-b", "main"]).unwrap();
+        git(&repo, &["config", "core.autocrlf", "false"]).unwrap();
+        fs::write(repo.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        fs::write(repo.join("README.md"), "readme\n").unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn x() -> i32 { 0 }\n").unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .unwrap();
+
+        // The test binary stands in for a setup step: `--list` prints and exits zero.
+        let exe = std::env::current_exe().unwrap();
+        let mut agents = Agents::open(&state).unwrap();
+        let handoff = AgentHandoff {
+            source_task: "previous".into(),
+            evidence_digest: "0".repeat(64),
+            context: "prior step".into(),
+            files: BTreeMap::from([
+                (
+                    "src/lib.rs".into(),
+                    Some("pub fn x() -> i32 { 7 }\n".into()),
+                ),
+                ("src/new.rs".into(), Some("pub fn y() {}\n".into())),
+                ("README.md".into(), None),
+            ]),
+        };
+        let task = agents
+            .create_with_handoff(
+                AgentSpec {
+                    agentlet: None,
+                    repository: repo.clone(),
+                    objective: "continue".into(),
+                    acceptance: "passes".into(),
+                    allowed_files: vec![
+                        "src/lib.rs".into(),
+                        "src/new.rs".into(),
+                        "README.md".into(),
+                    ],
+                    verification_files: vec!["Cargo.toml".into()],
+                    verify_executable: exe.clone(),
+                    verify_args: vec![],
+                    target: "agy".into(),
+                    model: "gemini-4-neon-medium".into(),
+                    generation_timeout_ms: 5_000,
+                    generation_idle_timeout_ms: None,
+                    verification_timeout_ms: 5_000,
+                    soft_timeouts: false,
+                    effort: None,
+                    sandbox: None,
+                    worker_env: None,
+                    workspace_setup: Some(WorkspaceSetup {
+                        steps: vec![SetupStep {
+                            executable: exe.clone(),
+                            args: vec!["--list".into()],
+                        }],
+                        timeout_ms: 30_000,
+                    }),
+                },
+                AgentBackend::Agy(AgyAgentPolicy {
+                    executable: Executable::new(&exe).unwrap(),
+                    version: "1.5.3".into(),
+                    model: "gemini-4-argon-medium".into(),
+                }),
+                Some(handoff),
+            )
+            .unwrap();
+        assert!(agents.prepare_workspace(&task).unwrap());
+        let artifacts = state.join("agent-artifacts").join(&task.id);
+        fs::create_dir_all(&artifacts).unwrap();
+        let outcome = agents
+            .ensure_workspace_setup(&task.id, &task, true, &artifacts)
+            .unwrap();
+        assert!(outcome.is_none(), "{outcome:?}");
+        let ws = &task.assignment.workspace;
+        assert_eq!(
+            fs::read_to_string(ws.join("src/lib.rs")).unwrap(),
+            "pub fn x() -> i32 { 7 }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("src/new.rs")).unwrap(),
+            "pub fn y() {}\n"
+        );
+        assert!(!ws.join("README.md").exists());
+
+        // A completed setup is not repeated on a reused worktree.
+        let before = agents.routing(&task.id).unwrap().len();
+        let again = agents
+            .ensure_workspace_setup(&task.id, &task, false, &artifacts)
+            .unwrap();
+        assert!(again.is_none(), "{again:?}");
+        assert!(
+            !agents.routing(&task.id).unwrap()[before..]
+                .iter()
+                .any(|e| e.stage == "workspace_setup_launched")
+        );
     }
 
     #[test]

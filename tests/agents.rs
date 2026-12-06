@@ -2079,6 +2079,13 @@ fn fake_setup() -> &'static Path {
 /// A fixture repository that ignores `deps/`, the way a Node repository ignores
 /// `node_modules`, with a verifier that fails unless setup installed into it.
 fn setup_attempt(mode: &str) -> (TempDir, PathBuf, Agents, clatterforge::agents::AgentTask) {
+    setup_attempt_with(mode, fake_setup())
+}
+
+fn setup_attempt_with(
+    mode: &str,
+    executable: &Path,
+) -> (TempDir, PathBuf, Agents, clatterforge::agents::AgentTask) {
     let dir = tempfile::tempdir().unwrap();
     let repo = fixture_repo(dir.path());
     fs::write(repo.join(".gitignore"), "deps/\n").unwrap();
@@ -2106,7 +2113,7 @@ fn setup_attempt(mode: &str) -> (TempDir, PathBuf, Agents, clatterforge::agents:
     specification.verify_args = vec!["needs_deps".into()];
     specification.workspace_setup = Some(clatterforge::agents::WorkspaceSetup {
         steps: vec![clatterforge::agents::SetupStep {
-            executable: fake_setup().into(),
+            executable: executable.into(),
             args: vec![mode.into()],
         }],
         timeout_ms: 10_000,
@@ -2187,5 +2194,51 @@ fn workspace_setup_that_leaves_unignored_files_fails_before_the_worker() {
     assert_eq!(done.status, AgentStatus::Failed);
     let error = done.error.unwrap_or_default();
     assert!(error.contains("stray.log"), "{error}");
+    assert!(done.execution.is_none());
+}
+
+#[test]
+fn a_retry_reruns_workspace_setup_that_failed_in_the_kept_worktree() {
+    let (_dir, _state, mut agents, approved) = setup_attempt("fail_once");
+    let failed = agents.run(&approved.id, approved.revision).unwrap();
+    assert_eq!(failed.status, AgentStatus::Failed, "{:?}", failed.error);
+    assert!(
+        failed
+            .assignment
+            .workspace
+            .join("deps/partial.txt")
+            .is_file()
+    );
+    let retried = agents
+        .retry(&failed.id, failed.revision, "fixture", false)
+        .unwrap();
+    let done = agents.run(&retried.id, retried.revision).unwrap();
+    assert_eq!(done.status, AgentStatus::AwaitingReview, "{:?}", done.error);
+    assert!(
+        done.assignment
+            .workspace
+            .join("deps/installed.txt")
+            .is_file()
+    );
+}
+
+#[test]
+fn workspace_setup_refuses_an_executable_that_changed_after_approval() {
+    let private = tempfile::tempdir().unwrap();
+    let executable = private.path().join("fake_setup.exe");
+    fs::copy(fake_setup(), &executable).unwrap();
+    let (_dir, _state, mut agents, approved) = setup_attempt_with("install", &executable);
+    let pinned = approved.assignment.workspace_setup.as_ref().unwrap();
+    assert_eq!(pinned.len(), 1);
+    let mut bytes = fs::read(&executable).unwrap();
+    bytes.extend_from_slice(b"tampered");
+    fs::write(&executable, bytes).unwrap();
+    let done = agents.run(&approved.id, approved.revision).unwrap();
+    assert_eq!(done.status, AgentStatus::Failed);
+    let error = done.error.unwrap_or_default();
+    assert!(
+        error.contains("no longer matches its approved executable"),
+        "{error}"
+    );
     assert!(done.execution.is_none());
 }
