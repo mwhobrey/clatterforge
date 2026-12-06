@@ -6,7 +6,7 @@ This self-contained, Apache-2.0 example tests whether Clatterforge rejects a con
 
 - `CONTRACT.md` — Clean-room specification of the 4-bit rotating ring problem (`equal` and held-out `alternating` variants).
 - `solver_stub.py` — Baseline stub placed in disposable target repositories as `solver.py`.
-- `verifier.py` — Exhaustive worst-case verifier. Executes candidate `solver.py` files inside an isolated Python child process (`python -I`) over JSON-lines stdio so hidden bits never exist in the solver process, checks determinism, and searches all 16 starting states across all 4 adversarial rotations up to 5 moves.
+- `verifier.py` — Exhaustive worst-case verifier. Executes candidate `solver.py` files inside an isolated Python child process (`python -B -I`) over JSON-lines stdio so hidden bits never exist in the solver process, checks determinism across every call, and searches all 16 starting states across all 4 adversarial rotations up to 5 moves. Note that this child process isolates puzzle state and stdio framing, not OS/host permissions — run untrusted or model-generated solvers only in an OS sandbox or isolated machine.
 - `controls/known_good.py` — Validated 5-move invariant-reduction solver (exits `0`).
 - `controls/confident_wrong.py` — Wins 16/16 static boards and 18,858/20,000 (~94.29%) random-rotation trials, yet fails deterministically under adversarial rotations (exits `1` with minimal counterexample `start=0001 rotations=[1, 2, 0, 1]`).
 - `controls/interface_cheat.py` — Attempts caller-frame inspection and falls back to an illegal duplicate-index pair `(0, 0)` (exits `2` with `PROTOCOL_ERROR`).
@@ -26,9 +26,17 @@ python examples/adversarial-verifier/verifier.py examples/adversarial-verifier/c
 
 ### 2. Full 5-scenario Clatterforge CLI harness (offline, no provider account needed)
 
+From the repository checkout:
+
 ```sh
 cargo +1.90.0 build --locked
 python examples/adversarial-verifier/run_example.py --auto --sanitize
+```
+
+When running from an extracted `evidence.zip` archive, pass the Clatterforge binary path explicitly:
+
+```sh
+python run_example.py --clatterforge /path/to/clatterforge --sanitize
 ```
 
 ### 3. Rust integration test suite

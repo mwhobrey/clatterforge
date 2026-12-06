@@ -40,4 +40,4 @@ Each entry in `history` is a dictionary:
 
 - **Worst-case guarantee**: Winning on average under random rotations is not enough. Every one of the 16 starting states (`0000`..`1111`) must win in at most 5 moves across all adversarial rotation sequences.
 - **Strict determinism**: Identical `(move_index, history)` / `(move_index, observed, history)` inputs must return identical outputs.
-- **Strict isolation**: `solver.py` runs in an isolated child process over JSON-lines stdio. The hidden board does not exist in the solver process, and booleans (`True`/`False`) are rejected where integers are required.
+- **Strict isolation**: `solver.py` runs in an isolated child process over JSON-lines stdio. The hidden board does not exist in the solver process, and booleans (`True`/`False`) are rejected where integers are required. Note: this child process isolates hidden game state and stdio framing, not OS/host permissions — run untrusted or model-generated solvers only inside an OS sandbox (such as Clatterforge's verifier sandbox) or on an isolated machine.

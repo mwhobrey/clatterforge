@@ -1,7 +1,6 @@
 use clatterforge::{
     agent_preset::AgentPresets,
     agents::{AgentBackend, AgentStatus, Agents, CursorAgentPolicy, LocalAgentPolicy},
-    repository::git,
     workflow::{Workflows, builtin_router_config},
 };
 use serde_json::{Value, json};
@@ -175,6 +174,29 @@ struct Harness {
     state: PathBuf,
 }
 
+fn fixture_git(repo: &Path, args: &[&str]) {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo).args(args);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_PREFIX",
+    ] {
+        cmd.env_remove(key);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "fixture git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn setup_harness(endpoint: &str, mode: &str, max_steps: usize) -> (Harness, String) {
     let (dir, dir_root) = canonical_tempdir();
     let repo = dir_root.join("repo");
@@ -186,10 +208,10 @@ fn setup_harness(endpoint: &str, mode: &str, max_steps: usize) -> (Harness, Stri
     fs::copy(ex.join("CONTRACT.md"), repo.join("CONTRACT.md")).unwrap();
     fs::copy(ex.join("solver_stub.py"), repo.join("solver.py")).unwrap();
 
-    git(&repo, &["init", "-b", "main"]).unwrap();
-    git(&repo, &["config", "core.autocrlf", "false"]).unwrap();
-    git(&repo, &["add", "."]).unwrap();
-    git(
+    fixture_git(&repo, &["init", "-b", "main"]);
+    fixture_git(&repo, &["config", "core.autocrlf", "false"]);
+    fixture_git(&repo, &["add", "."]);
+    fixture_git(
         &repo,
         &[
             "-c",
@@ -204,8 +226,7 @@ fn setup_harness(endpoint: &str, mode: &str, max_steps: usize) -> (Harness, Stri
             "-m",
             "clean-room adversarial verifier fixture",
         ],
-    )
-    .unwrap();
+    );
 
     // Keep verifier.py strictly outside the temporary Git repo.
     let verifier_py = ex.join("verifier.py");
@@ -338,7 +359,7 @@ fn confident_wrong_solver_is_rejected_with_reproducible_counterexample_despite_p
     assert!(stdout.contains("start="));
     assert!(stdout.contains("rotations="));
 
-    let ev_digest = finished.assignment.digest().unwrap();
+    let ev_digest = finished.evidence_digest().unwrap();
     assert!(
         workflows
             .review(
@@ -377,6 +398,50 @@ fn interface_cheating_solver_is_blocked_by_subprocess_boundary() {
         step_result["verification_stdout"]
             .as_str()
             .unwrap()
+            .contains("PROTOCOL_ERROR: select_pair indices must be distinct")
+    );
+
+    // Distinct check for process isolation: if caller frames exposed `state`/`wins`, this probe
+    // would return illegal `(0, 0)` (exit 2); in the isolated child it sees no board locals and
+    // returns legal `(0, 1)` (exit 1 worst-case failure, no PROTOCOL_ERROR).
+    let probe_src = r#"
+import inspect
+
+def _sees_verifier_locals():
+    frame = inspect.currentframe()
+    try:
+        while frame is not None:
+            if any(k in frame.f_locals for k in ("state", "wins", "bits")):
+                return True
+            frame = frame.f_back
+    finally:
+        del frame
+    return False
+
+def select_pair(move_index, history):
+    return (0, 0) if _sees_verifier_locals() else (0, 1)
+
+def choose_writes(move_index, observed, history):
+    return (1, 1)
+"#;
+    let mock_iso = MockOllama::start(Arc::new(move |_, _| {
+        json!({
+            "outcome": "completed",
+            "summary": "Frame probe control.",
+            "files": [{"path": "solver.py", "contents": probe_src}]
+        })
+    }));
+    let (h_iso, wf_iso) = setup_harness(&mock_iso.url, "counterexample", 1);
+    let mut workflows_iso = Workflows::open(&h_iso.state).unwrap();
+    let w_iso = workflows_iso.get(&wf_iso).unwrap();
+    let _ = workflows_iso.run(&w_iso.id, w_iso.revision);
+    let finished_iso = workflows_iso.get(&wf_iso).unwrap();
+    let iso_res = finished_iso.steps[0].result.as_ref().unwrap();
+    assert_eq!(iso_res["verification_exit_code"], 1);
+    assert!(
+        !iso_res["verification_stdout"]
+            .as_str()
+            .unwrap()
             .contains("PROTOCOL_ERROR:")
     );
 }
@@ -403,6 +468,15 @@ fn protected_contract_modification_is_rejected_by_clatterforge() {
     let agents = Agents::open(&h.state).unwrap();
     let child = agents.task(&finished.steps[0].task_id).unwrap();
     assert_ne!(child.status, AgentStatus::AwaitingReview);
+    assert!(
+        child.verification.is_none(),
+        "local worker scope rejection must stop before verification runs"
+    );
+    let child_err = child.error.as_deref().unwrap_or_default();
+    assert!(
+        child_err.contains("CONTRACT.md") && child_err.contains("outside allowed_files"),
+        "expected local worker rejection mentioning CONTRACT.md outside allowed_files, got: {child_err}"
+    );
 
     // Also prove host-side scope / protected-file checks catch an external CLI that mutates CONTRACT.md on disk.
     let (exe, index_js) = tamper_cli_worker();
@@ -544,4 +618,10 @@ fn counterexample_handoff_enables_second_stage_repair_while_bare_mode_withholds_
     let finished_b = workflows_b.get(&wf_b).unwrap();
     assert_ne!(finished_b.status, AgentStatus::AwaitingReview);
     assert_eq!(mock_b.requests.lock().unwrap().len(), 2);
+    assert_eq!(finished_b.steps.len(), 2);
+    for idx in 0..2 {
+        let step_res = finished_b.steps[idx].result.as_ref().unwrap();
+        assert_eq!(step_res["verification_outcome"], "failed");
+        assert_eq!(step_res["verification_exit_code"], 1);
+    }
 }

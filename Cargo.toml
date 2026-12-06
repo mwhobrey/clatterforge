@@ -39,6 +39,7 @@ harness = false
 [[bench]]
 name = "adversarial_counterexample_ab"
 harness = false
+test = false
 
 [dev-dependencies]
 rmcp = { version = "3", features = ["client"] }

@@ -117,15 +117,20 @@ def validate_writes(raw: Any) -> tuple[int, int]:
 class IsolatedSolverClient:
     """Persistent isolated subprocess proxy with strict schema and determinism checks."""
 
+    _STDERR_TAIL_MAX = 4096
+
     def __init__(self, solver_path: Path, call_timeout: float) -> None:
         self.solver_path = solver_path.resolve()
         self.call_timeout = call_timeout
         self.proc: subprocess.Popen[str] | None = None
         self._lines: queue.Queue[str | None] = queue.Queue()
         self._reader: threading.Thread | None = None
-        self._cache: dict[tuple[Any, ...], tuple[int, int]] = {}
+        self._stderr_reader: threading.Thread | None = None
+        self._stderr_lock = threading.Lock()
+        self._stderr_tail = ""
+        self._recorded: dict[tuple[Any, ...], tuple[int, int]] = {}
         self.unique_queries = 0
-        self._checked_writes_determinism = False
+        self.total_queries = 0
 
     def __enter__(self) -> IsolatedSolverClient:
         if not self.solver_path.is_file():
@@ -138,9 +143,11 @@ class IsolatedSolverClient:
             text=True,
             encoding="utf-8",
         )
-        assert self.proc.stdout is not None
+        assert self.proc.stdout is not None and self.proc.stderr is not None
         self._reader = threading.Thread(target=self._pump_stdout, daemon=True)
         self._reader.start()
+        self._stderr_reader = threading.Thread(target=self._pump_stderr, daemon=True)
+        self._stderr_reader.start()
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -169,10 +176,29 @@ class IsolatedSolverClient:
         finally:
             self._lines.put(None)
 
+    def _pump_stderr(self) -> None:
+        assert self.proc is not None and self.proc.stderr is not None
+        try:
+            while True:
+                chunk = self.proc.stderr.read(1024)
+                if not chunk:
+                    break
+                with self._stderr_lock:
+                    combined = self._stderr_tail + chunk
+                    if len(combined) > self._STDERR_TAIL_MAX:
+                        combined = combined[-self._STDERR_TAIL_MAX :]
+                    self._stderr_tail = combined
+        except (OSError, ValueError):
+            pass
+
+    def _recent_stderr(self) -> str:
+        with self._stderr_lock:
+            return self._stderr_tail.strip()
+
     def _raw_rpc(self, payload: dict[str, Any]) -> Any:
         assert self.proc is not None and self.proc.stdin is not None
         if self.proc.poll() is not None:
-            stderr_tail = self.proc.stderr.read().strip() if self.proc.stderr else ""
+            stderr_tail = self._recent_stderr()
             raise ProtocolViolation(f"solver process exited unexpectedly ({stderr_tail or self.proc.returncode})")
         try:
             self.proc.stdin.write(json.dumps(payload) + "\n")
@@ -185,7 +211,7 @@ class IsolatedSolverClient:
             self.proc.kill()
             raise ProtocolViolation(f"solver call timed out after {self.call_timeout:.2f}s") from exc
         if line is None:
-            stderr_tail = self.proc.stderr.read().strip() if self.proc.stderr else ""
+            stderr_tail = self._recent_stderr()
             raise ProtocolViolation(f"solver closed protocol stream ({stderr_tail or 'EOF'})")
         try:
             resp = json.loads(line)
@@ -197,17 +223,25 @@ class IsolatedSolverClient:
 
     def select_pair(self, move_index: int, history: tuple[tuple[int, int, int, int, int, int, int], ...]) -> tuple[int, int]:
         key = ("select_pair", move_index, history)
-        if key in self._cache:
-            return self._cache[key]
         hist_dicts = _history_dicts(history)
-        first = validate_pair(self._raw_rpc({"op": "select_pair", "move_index": move_index, "history": hist_dicts}))
-        if move_index == 0 and not history:
-            second = validate_pair(self._raw_rpc({"op": "select_pair", "move_index": move_index, "history": hist_dicts}))
-            if first != second:
-                raise ProtocolViolation(f"non-deterministic select_pair(0, []): {first} != {second}")
-        self._cache[key] = first
-        self.unique_queries += 1
-        return first
+        result = validate_pair(self._raw_rpc({"op": "select_pair", "move_index": move_index, "history": hist_dicts}))
+        self.total_queries += 1
+        if key in self._recorded:
+            if self._recorded[key] != result:
+                raise ProtocolViolation(
+                    f"non-deterministic select_pair({move_index}, ...): {self._recorded[key]} != {result}"
+                )
+        else:
+            if move_index == 0 and not history:
+                repeat = validate_pair(
+                    self._raw_rpc({"op": "select_pair", "move_index": move_index, "history": hist_dicts})
+                )
+                self.total_queries += 1
+                if repeat != result:
+                    raise ProtocolViolation(f"non-deterministic select_pair(0, []): {result} != {repeat}")
+            self._recorded[key] = result
+            self.unique_queries += 1
+        return result
 
     def choose_writes(
         self,
@@ -216,19 +250,26 @@ class IsolatedSolverClient:
         history: tuple[tuple[int, int, int, int, int, int, int], ...],
     ) -> tuple[int, int]:
         key = ("choose_writes", move_index, observed, history)
-        if key in self._cache:
-            return self._cache[key]
         hist_dicts = _history_dicts(history)
         req = {"op": "choose_writes", "move_index": move_index, "observed": list(observed), "history": hist_dicts}
-        first = validate_writes(self._raw_rpc(req))
-        if not self._checked_writes_determinism:
-            second = validate_writes(self._raw_rpc(req))
-            if first != second:
-                raise ProtocolViolation(f"non-deterministic choose_writes({move_index}, {observed}): {first} != {second}")
-            self._checked_writes_determinism = True
-        self._cache[key] = first
-        self.unique_queries += 1
-        return first
+        result = validate_writes(self._raw_rpc(req))
+        self.total_queries += 1
+        if key in self._recorded:
+            if self._recorded[key] != result:
+                raise ProtocolViolation(
+                    f"non-deterministic choose_writes({move_index}, {observed}): {self._recorded[key]} != {result}"
+                )
+        else:
+            if self.unique_queries == 1:
+                repeat = validate_writes(self._raw_rpc(req))
+                self.total_queries += 1
+                if repeat != result:
+                    raise ProtocolViolation(
+                        f"non-deterministic choose_writes({move_index}, {observed}): {result} != {repeat}"
+                    )
+            self._recorded[key] = result
+            self.unique_queries += 1
+        return result
 
 
 def _history_dicts(history: tuple[tuple[int, int, int, int, int, int, int], ...]) -> list[dict[str, Any]]:
