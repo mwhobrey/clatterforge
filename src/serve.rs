@@ -3734,6 +3734,7 @@ mod tests {
             decision_timeout_ms: 120000,
             created_by: "test".into(),
             require_clean_checkout: false,
+            workspace_setup: None,
         };
 
         let flat = workflow_profile_summary_with_index(&profile, None);

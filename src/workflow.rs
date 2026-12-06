@@ -102,6 +102,11 @@ pub struct Profile {
     pub created_by: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_clean_checkout: bool,
+    /// The workspace setup every worker shares, pinned by path and hash when the profile
+    /// was built. The workflow's approval digest covers the profile, so a child stage
+    /// must run exactly these executables, not whatever sits at the paths at dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_setup: Option<Vec<crate::codex::PinnedCommand>>,
 }
 impl Profile {
     pub fn decision_limit(&self) -> usize {
@@ -256,7 +261,35 @@ impl Profile {
                     && p.soft_timeouts == first.soft_timeouts,
                 "workers must share one protected acceptance verifier"
             );
+            // Stages share one worktree, and setup runs once in it, so every worker must
+            // need the same setup or a later stage would find it set up for another.
+            ensure!(
+                p.workspace_setup == first.workspace_setup,
+                "workers must share one workspace setup"
+            );
             p.backend.validate_with_seen(&mut verified_executables)?;
+        }
+        match (&first.workspace_setup, &self.workspace_setup) {
+            (None, None) => {}
+            (Some(setup), Some(pins)) => {
+                setup.validate()?;
+                ensure!(
+                    pins.len() == setup.steps.len()
+                        && setup.steps.iter().zip(pins).all(|(step, pin)| {
+                            step.args == pin.args
+                                && step
+                                    .pinned()
+                                    .is_ok_and(|p| p.executable.path == pin.executable.path)
+                        }),
+                    "workflow workspace setup pins do not match its workers"
+                );
+                for pin in pins {
+                    pin.validate_with_seen(&mut verified_executables)?;
+                }
+            }
+            _ => anyhow::bail!(
+                "workflow workspace setup pins do not match its workers; create the profile again"
+            ),
         }
         for file in self.scope() {
             ensure!(
@@ -3268,6 +3301,17 @@ impl Workflows {
             executable: crate::codex::Executable::new(&first.verify_executable)?,
             args: first.verify_args.clone(),
         };
+        let workspace_setup = first
+            .workspace_setup
+            .as_ref()
+            .map(|setup| {
+                setup
+                    .steps
+                    .iter()
+                    .map(crate::agents::SetupStep::pinned)
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
         let profile = Profile {
             name,
             repository: Repository::inspect(
@@ -3284,6 +3328,7 @@ impl Workflows {
             decision_timeout_ms,
             created_by: by,
             require_clean_checkout: false,
+            workspace_setup,
         };
         profile.validate()?;
         Ok(profile)
@@ -4517,6 +4562,10 @@ impl Workflows {
                         w.phase = "executing".into();
                         Ok(())
                     })?;
+                    ensure!(
+                        child.assignment.workspace_setup == w.assignment.profile.workspace_setup,
+                        "a workspace setup executable changed since the workflow was approved"
+                    );
                     let mut service = TaskService::open(&self.root)?;
                     self.check_running(id)?;
                     let approved = service.approve(
@@ -5729,6 +5778,7 @@ mod tests {
             decision_timeout_ms: 1000,
             created_by: "fixture".into(),
             require_clean_checkout: false,
+            workspace_setup: None,
         };
         let step1 = Step {
             worker: "agy-impl".into(),
@@ -5802,6 +5852,7 @@ mod tests {
             decision_timeout_ms: 1000,
             created_by: "fixture".into(),
             require_clean_checkout: false,
+            workspace_setup: None,
         };
         let provider_step = Step {
             worker: "agy-impl".into(),
@@ -5889,6 +5940,7 @@ mod tests {
             decision_timeout_ms: 1000,
             created_by: "fixture".into(),
             require_clean_checkout: false,
+            workspace_setup: None,
         };
         let agy_std_quota = Step {
             worker: "agy-std".into(),
@@ -6005,6 +6057,7 @@ mod tests {
             decision_timeout_ms: 1000,
             created_by: "fixture".into(),
             require_clean_checkout: false,
+            workspace_setup: None,
         };
         let cp = Checkpoint {
             tree: "a".repeat(40),
@@ -6071,6 +6124,121 @@ mod tests {
             }
             other => panic!("expected early Escalate on deadlock, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_profile_pins_one_workspace_setup_that_every_worker_shares() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_root = crate::repository::canonical(tmp.path()).unwrap();
+        let state = dir_root.as_path().join("state");
+        let repo = dir_root.as_path().join("repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        git(&repo, &["init", "-b", "main"]).unwrap();
+        git(&repo, &["config", "core.autocrlf", "false"]).unwrap();
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[package]
+name = \"x\"
+",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn v() -> i32 { 0 }
+",
+        )
+        .unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let mut presets = AgentPresets::open(&state).unwrap();
+        for name in ["first", "second"] {
+            presets
+                .create(
+                    name,
+                    repo.clone(),
+                    crate::agents::AgentBackend::Agy(crate::agents::AgyAgentPolicy {
+                        executable: crate::codex::Executable::new(&exe).unwrap(),
+                        version: "1.5.3".into(),
+                        model: "gemini-4-argon-medium".into(),
+                    }),
+                    vec!["src/lib.rs".into()],
+                    vec!["Cargo.toml".into()],
+                    exe.clone(),
+                    vec![],
+                    5_000,
+                    5_000,
+                    None,
+                    "op",
+                )
+                .unwrap();
+        }
+        let setup = |arg: &str| crate::agents::WorkspaceSetup {
+            steps: vec![crate::agents::SetupStep {
+                executable: exe.clone(),
+                args: vec![arg.into()],
+            }],
+            timeout_ms: 10_000,
+        };
+        presets
+            .set_workspace_setup("first", Some(setup("ci")))
+            .unwrap();
+        presets
+            .set_workspace_setup("second", Some(setup("install")))
+            .unwrap();
+        let workers = || vec![("first".into(), "a".into()), ("second".into(), "b".into())];
+        let workflows = Workflows::open(&state).unwrap();
+        let refused = workflows
+            .create_profile(
+                "mixed".into(),
+                builtin_router_config(&state),
+                workers(),
+                2,
+                5_000,
+                "op".into(),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("share one workspace setup"),
+            "{refused:#}"
+        );
+
+        presets
+            .set_workspace_setup("second", Some(setup("ci")))
+            .unwrap();
+        let profile = workflows
+            .create_profile(
+                "shared".into(),
+                builtin_router_config(&state),
+                workers(),
+                2,
+                5_000,
+                "op".into(),
+            )
+            .unwrap();
+        let pins = profile.workspace_setup.as_ref().unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(
+            pins[0].executable,
+            crate::codex::Executable::new(&exe).unwrap()
+        );
+        assert_eq!(pins[0].args, vec!["ci".to_string()]);
     }
 
     #[test]
@@ -6395,6 +6563,7 @@ mod tests {
             decision_timeout_ms: 5_000,
             created_by: "test".into(),
             require_clean_checkout: false,
+            workspace_setup: None,
         };
 
         // 1. Scoreboard where agy-std succeeded/exceptional on standard tasks & codex-std failed/redone -> picks agy-std.
@@ -6662,6 +6831,7 @@ mod tests {
             decision_timeout_ms: 5_000,
             created_by: "test".into(),
             require_clean_checkout: false,
+            workspace_setup: None,
         };
 
         let wf = Workflow {
@@ -7121,6 +7291,7 @@ mod tests {
             decision_timeout_ms: 5_000,
             created_by: "test".into(),
             require_clean_checkout: false,
+            workspace_setup: None,
         };
         assert!(
             bad_profile
@@ -7152,6 +7323,7 @@ mod tests {
             decision_timeout_ms: 5_000,
             created_by: "test".into(),
             require_clean_checkout: false,
+            workspace_setup: None,
         };
         profile.validate().unwrap();
 
@@ -7506,6 +7678,7 @@ mod tests {
             decision_timeout_ms: 5_000,
             created_by: "test".into(),
             require_clean_checkout: false,
+            workspace_setup: None,
         };
         profile(crate::agents::MAX_VERIFICATION_FILES - 1)
             .validate()

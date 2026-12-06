@@ -2734,20 +2734,29 @@ impl Agents {
             task.assignment.workspace.to_string_lossy().as_bytes(),
         ));
         let state = fs::read_to_string(&marker).ok();
-        if state.as_deref() == Some(format!("done {digest}").as_str()) {
+        // A marker left by a removed worktree at the same path says nothing about this one.
+        if !created && state.as_deref() == Some(format!("done {digest}").as_str()) {
             return Ok(None);
         }
         let interrupted = state.as_deref() == Some(format!("started {digest}").as_str());
         if !created && !interrupted {
             return Ok(Some((
                 AgentStatus::Failed,
-                "the existing worktree was not prepared with this workspace setup and may hold earlier work; retry with a new worktree; the worker did not start".into(),
+                "the existing worktree was not prepared with this workspace setup, may hold earlier work, or may still have a setup process that was never confirmed stopped; retry with a new worktree; the worker did not start".into(),
             )));
         }
         fs::write(&marker, format!("started {digest}"))?;
         let timeout_ms = spec_setup.map_or(0, |setup| setup.timeout_ms);
-        if let Some(failure) = self.run_workspace_setup(id, task, timeout_ms, steps, directory)? {
-            return Ok(Some(failure));
+        let attempt = task.attempt_history.len() + 1;
+        match self.run_workspace_setup(id, task, timeout_ms, steps, directory, attempt) {
+            Ok(Some(failure)) => return Ok(Some(failure)),
+            Ok(None) => {}
+            Err(error) => {
+                // The process tree may not be confirmed stopped, so no retry may start
+                // setup in this worktree again.
+                fs::write(&marker, format!("blocked {digest}"))?;
+                return Err(error);
+            }
         }
         fs::write(&marker, format!("done {digest}"))?;
         Ok(None)
@@ -2755,7 +2764,7 @@ impl Agents {
 
     /// Runs each pinned setup step in the worktree under one budget. Returns the status and
     /// failure to record, or `None` when every step exited zero. Logs stay under
-    /// `setup-<n>.*`. Files a handoff wrote are inherited state: setup neither reverts them
+    /// `setup-attempt<a>-<n>.*`, so a retry keeps the failed attempt's logs. Files a handoff wrote are inherited state: setup neither reverts them
     /// nor counts them as its own output, and any change setup makes to one is undone.
     fn run_workspace_setup(
         &self,
@@ -2764,6 +2773,7 @@ impl Agents {
         timeout_ms: u64,
         steps: &[PinnedCommand],
         directory: &Path,
+        attempt: usize,
     ) -> Result<Option<(AgentStatus, String)>> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         for (index, pinned) in steps.iter().enumerate() {
@@ -2789,7 +2799,7 @@ impl Agents {
             command
                 .args(&pinned.args)
                 .current_dir(&task.assignment.workspace);
-            let phase = format!("setup-{}", index + 1);
+            let phase = format!("setup-attempt{attempt}-{}", index + 1);
             let remaining = deadline
                 .saturating_duration_since(std::time::Instant::now())
                 .as_millis() as u64;
@@ -2909,7 +2919,11 @@ impl Agents {
                     Some(contents)
                         if fs::read(&file).ok().as_deref() != Some(contents.as_bytes()) =>
                     {
-                        fs::write(&file, contents)?;
+                        if let Some(parent) = file.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        // Recheck after creating directories; restored paths never follow links.
+                        fs::write(safe_file(workspace, path)?, contents)?;
                         restored.push(path.clone());
                     }
                     None if file.exists() => {
@@ -4533,6 +4547,25 @@ gemini-4-argon-medium\tGemini 4 Argon (Medium)\n";
                 .iter()
                 .any(|e| e.stage == "workspace_setup_launched")
         );
+
+        // A worktree recreated at the same path runs setup again despite the old marker.
+        git(
+            &repo,
+            &["worktree", "remove", "--force", ws.to_str().unwrap()],
+        )
+        .unwrap();
+        assert!(agents.prepare_workspace(&task).unwrap());
+        let before = agents.routing(&task.id).unwrap().len();
+        let rerun = agents
+            .ensure_workspace_setup(&task.id, &task, true, &artifacts)
+            .unwrap();
+        assert!(rerun.is_none(), "{rerun:?}");
+        assert!(
+            agents.routing(&task.id).unwrap()[before..]
+                .iter()
+                .any(|e| e.stage == "workspace_setup_launched")
+        );
+        assert!(artifacts.join("setup-attempt1-1.stdout.log").is_file());
     }
 
     #[test]
