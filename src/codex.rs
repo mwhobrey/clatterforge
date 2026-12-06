@@ -76,7 +76,7 @@ impl Executable {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedCommand {
     pub executable: Executable,
     pub args: Vec<String>,
