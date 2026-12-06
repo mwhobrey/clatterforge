@@ -37,6 +37,8 @@ MAINTAINED = [
     'docs/runbook/packaging.md', 'docs/runbook/managed-host.md',
     'docs/PROVIDER_POLICY.md',
     'site/index.html',
+    'site/examples.html',
+    'site/adversarial-verifier.html',
 ]
 
 

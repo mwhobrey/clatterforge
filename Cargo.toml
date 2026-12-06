@@ -36,6 +36,10 @@ libc = "0.2"
 name = "rha_live"
 harness = false
 
+[[bench]]
+name = "adversarial_counterexample_ab"
+harness = false
+
 [dev-dependencies]
 rmcp = { version = "3", features = ["client"] }
 tempfile = "3"

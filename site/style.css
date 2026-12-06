@@ -345,4 +345,10 @@ h1, h2, h3 { color: var(--white); }
 .case-figures .fig figcaption > p:not(.fig-no) { max-width: 48em; }
 .case-downloads h3 { font-size: 22px; }
 .case-downloads p { margin: 12px 0 24px; color: var(--steel); }
+.case-switch { display: flex; flex-wrap: wrap; gap: 10px 24px; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid var(--rule); font: 600 12px/1.4 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; }
+.case-switch a { color: var(--steel); text-decoration: none; }
+.case-switch a:hover { color: var(--white); }
+.case-switch a[aria-current="page"] { color: var(--orange); }
+.case-log { margin: 20px 0 0; padding: 18px 20px; border: 1px solid var(--rule-2); background: var(--ink-2); overflow-x: auto; font: 500 13px/1.6 var(--mono); color: var(--text); }
+.case-log code { background: none; padding: 0; color: inherit; }
 @media (min-width: 760px) { .case-results, .case-downloads { grid-template-columns: 1fr 1fr; } }
