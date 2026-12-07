@@ -47,6 +47,7 @@ use std::path::{Path, PathBuf};
 pub struct CliContext {
     pub invoked_name: String,
     pub state: PathBuf,
+    pub state_source: crate::runner::StateSource,
     pub url: Option<String>,
     pub remote: Option<String>,
     pub local: bool,
