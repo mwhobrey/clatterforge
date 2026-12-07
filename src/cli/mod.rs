@@ -305,7 +305,8 @@ fn run() -> Result<()> {
     let invoked = invoked_command_name();
     let matches = build_command(&invoked).get_matches();
     let cli = Cli::from_arg_matches(&matches)?;
-    let state = resolve_state(cli.state.as_deref()).path;
+    let state_resolution = resolve_state(cli.state.as_deref());
+    let state = state_resolution.path;
     configure_logging(&cli, &state)?;
 
     let config = CliConfig::load(&resolve_config_path(&state))?;
@@ -313,6 +314,7 @@ fn run() -> Result<()> {
     let ctx = CliContext {
         invoked_name: invoked,
         state,
+        state_source: state_resolution.source,
         url: cli.url,
         remote: cli.remote,
         local: cli.local,

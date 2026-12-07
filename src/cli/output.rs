@@ -146,9 +146,54 @@ impl Printer {
         ));
         out
     }
+
+    pub fn format_diff_line(&self, line: &str) -> String {
+        if line.starts_with("diff --git") || line.starts_with("+++ ") || line.starts_with("--- ") {
+            self.bold(line)
+        } else if line.starts_with("@@") {
+            self.orange(line)
+        } else if line.starts_with('+') {
+            self.teal(line)
+        } else if line.starts_with('-') {
+            self.red(line)
+        } else {
+            line.to_string()
+        }
+    }
+
+    pub fn format_diff(&self, diff: &str) -> String {
+        diff.lines()
+            .map(|line| self.format_diff_line(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 pub fn print_pretty_json<T: Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_formatting_respects_color_toggle() {
+        let colored = Printer {
+            json: false,
+            color: true,
+        };
+        assert!(colored.format_diff_line("+added").contains("\x1b["));
+        assert!(colored.format_diff_line("-removed").contains("\x1b["));
+        assert!(colored.format_diff_line("@@ -1 +1 @@").contains("\x1b["));
+        assert!(colored.format_diff_line("+++ b/file").contains("\x1b["));
+
+        let plain = Printer::resolve(false, true, ColorPreference::Always);
+        assert!(!plain.color);
+        assert_eq!(plain.format_diff_line("+added"), "+added");
+        assert_eq!(plain.format_diff_line("-removed"), "-removed");
+        assert_eq!(plain.format_diff_line("@@ -1 +1 @@"), "@@ -1 +1 @@");
+        assert_eq!(plain.format_diff_line(" context"), " context");
+    }
 }
