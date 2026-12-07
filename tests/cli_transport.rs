@@ -153,19 +153,21 @@ fn hybrid_transport_auto_discovers_local_serve_and_enforces_fail_closed_http_mod
         String::from_utf8_lossy(&doc.stderr)
     );
     let doc_json: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert_eq!(doc_json["transport"]["mode"], "http");
     assert!(
-        doc_json["transport"]
+        doc_json["transport"]["url"]
             .as_str()
             .unwrap()
             .contains(&format!("127.0.0.1:{port}")),
         "expected HTTP transport in auto mode, got: {doc_json}"
     );
+    assert_eq!(doc_json["transport"]["server_reachable"], true);
 
     // 2. `--local` forces direct Local transport even while `serve` is running.
     let doc_local = run_cli(&state, &["--local", "--json", "doctor"], &[]);
     assert!(doc_local.status.success());
     let doc_local_json: serde_json::Value = serde_json::from_slice(&doc_local.stdout).unwrap();
-    assert_eq!(doc_local_json["transport"], "Local");
+    assert_eq!(doc_local_json["transport"]["mode"], "local");
 
     // 3. Full approve -> run -> review lifecycle over auto-discovered HTTP transport.
     let approved = run_cli(
