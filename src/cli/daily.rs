@@ -279,6 +279,7 @@ pub fn handle_init(ctx: &CliContext, args: &InitArgs) -> Result<()> {
 }
 
 pub fn handle_new(ctx: &CliContext, args: &NewArgs) -> Result<()> {
+    let client = ctx.client()?;
     let profile = match &args.profile {
         Some(p) => p.clone(),
         None => {
@@ -301,18 +302,18 @@ pub fn handle_new(ctx: &CliContext, args: &NewArgs) -> Result<()> {
             }
         }
     };
-    helpers::run_workflow_create(
-        ctx,
-        &profile,
-        &args.objective,
-        &args.acceptance,
-        &args.allowed_files,
-        args.auto_scope,
-        args.generation_timeout_ms,
-        args.generation_idle_timeout_ms,
-        args.verification_timeout_ms,
-        args.require_clean,
-    )
+    let detail = client.create_workflow(&crate::cli::transport::CreateWorkflowRequest {
+        profile,
+        objective: args.objective.clone(),
+        acceptance: args.acceptance.clone(),
+        allowed_files: args.allowed_files.clone(),
+        auto_scope: args.auto_scope,
+        generation_timeout_ms: args.generation_timeout_ms,
+        generation_idle_timeout_ms: args.generation_idle_timeout_ms,
+        verification_timeout_ms: args.verification_timeout_ms,
+        require_clean_checkout: args.require_clean,
+    })?;
+    ctx.printer.print_detail(&detail)
 }
 
 pub fn handle_status(ctx: &CliContext, _args: &StatusArgs) -> Result<()> {
@@ -352,7 +353,9 @@ pub fn handle_approve(ctx: &CliContext, args: &ApproveArgs) -> Result<()> {
         .context("--digest is required (interactive confirmation arrives in #95)")?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let actor = ctx.resolve_actor(&cwd)?;
-    let detail = ctx.client().approve(&args.task, revision, digest, &actor)?;
+    let detail = ctx
+        .client()?
+        .approve(&args.task, revision, digest, &actor)?;
     ctx.printer.print_detail(&detail)
 }
 
@@ -380,7 +383,7 @@ pub fn handle_review(ctx: &CliContext, args: &ReviewArgs) -> Result<()> {
         .context("--digest is required (interactive review arrives in #95)")?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let actor = ctx.resolve_actor(&cwd)?;
-    let detail = ctx.client().review_with_comments(
+    let detail = ctx.client()?.review_with_comments(
         &args.task,
         revision,
         digest,
@@ -395,7 +398,8 @@ pub fn handle_retry(ctx: &CliContext, args: &RetryArgs) -> Result<()> {
     let revision = args.revision.context("--revision is required")?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let actor = ctx.resolve_actor(&cwd)?;
-    let retried = ctx.client().retry(
+    let client = ctx.client()?;
+    let retried = client.retry(
         &args.task,
         revision,
         &actor,
@@ -405,7 +409,7 @@ pub fn handle_retry(ctx: &CliContext, args: &RetryArgs) -> Result<()> {
         args.guidance.clone(),
     )?;
     if args.run {
-        let outcome = ctx.client().run(&retried.id, retried.revision)?;
+        let outcome = client.run(&retried.id, retried.revision)?;
         ctx.printer.print_detail(&outcome.detail)?;
         if !outcome.succeeded {
             return Err(crate::cli::transport::ExitError::new(
@@ -427,7 +431,7 @@ pub fn handle_cancel(ctx: &CliContext, args: &CancelArgs) -> Result<()> {
         Some(b) => Some(b.clone()),
         None => ctx.resolve_actor(&cwd).ok(),
     };
-    let detail = ctx.client().cancel(&args.task, revision, by.as_deref())?;
+    let detail = ctx.client()?.cancel(&args.task, revision, by.as_deref())?;
     ctx.printer.print_detail(&detail)
 }
 
@@ -473,6 +477,7 @@ pub fn handle_apply(ctx: &CliContext, args: &ApplyArgs) -> Result<()> {
 }
 
 pub fn handle_deliver(ctx: &CliContext, args: &DeliverArgs) -> Result<()> {
+    ctx.ensure_local("deliver")?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     match &args.command {
         DeliverCmd::Commit {
@@ -540,11 +545,12 @@ pub fn handle_resume(ctx: &CliContext, args: &ResumeArgs) -> Result<()> {
 }
 
 pub fn handle_doctor(ctx: &CliContext) -> Result<()> {
+    let client = ctx.client()?;
     let summary = serde_json::json!({
         "command": ctx.invoked_name,
         "version": env!("CARGO_PKG_VERSION"),
         "state_dir": ctx.state,
-        "transport": format!("{:?}", ctx.client().kind()),
+        "transport": format!("{:?}", client.kind()),
     });
     if ctx.json {
         return crate::cli::output::print_pretty_json(&summary);

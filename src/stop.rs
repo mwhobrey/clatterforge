@@ -13,10 +13,10 @@
 use crate::open_sqlite_with_retry;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StopState {
     pub stopped: bool,
     pub by: Option<String>,

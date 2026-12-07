@@ -3,9 +3,9 @@
 
 use crate::{agents, orchestration, store};
 use anyhow::{Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Row {
     pub kind: String,
     pub id: String,
@@ -22,7 +22,7 @@ pub struct Row {
     pub children: Vec<Row>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttemptDetail {
     pub id: String,
     pub started_at: Option<u64>,
@@ -35,7 +35,7 @@ pub struct AttemptDetail {
 
 /// A bounded slice of a captured artifact's content (diff, verifier stdout/stderr).
 /// Built from bytes the caller already read; this type does no I/O of its own.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Preview {
     pub label: String,
     pub path: String,
@@ -64,7 +64,7 @@ pub fn build_preview(
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Detail {
     pub kind: String,
     pub id: String,
@@ -95,6 +95,7 @@ pub struct Detail {
     /// Populated by `TaskService::detail` (which owns the `Coordination` lookup this pure
     /// module has no access to), not by `fake_detail`/`orchestrate_detail` below - both
     /// default this to empty, same pattern as `AttemptDetail.previews`.
+    #[serde(default)]
     pub depends_on: Vec<DependencyStatus>,
     /// A human-readable description of repository drift since this assignment's context
     /// was captured (e.g. "base moved from aaa to bbb"), populated by `TaskService::detail`
@@ -102,6 +103,7 @@ pub struct Detail {
     /// would actually hit this. `None` either means nothing drifted, or the task isn't in
     /// that state yet. Same defaults-empty-here, populated-by-TaskService convention as
     /// `depends_on`.
+    #[serde(default)]
     pub conflict: Option<String>,
     /// M10.3 Phase 4: the agent engine's best-effort Windows workspace-
     /// path-length diagnostic (see `agents::workspace_path_warning`),
@@ -109,11 +111,12 @@ pub struct Detail {
     /// other engine - they don't yet carry this check (see
     /// `docs/m10.3/M10_3_REMAINING_RISKS.md`) - and for an agent task
     /// whose workspace path never crossed the threshold.
+    #[serde(default)]
     pub workspace_warning: Option<String>,
     /// Observed host activity; it is not verification or agent-reported completion.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<crate::agent_progress::AgentProgress>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routing: Vec<crate::agents::RoutingEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<serde_json::Value>,
@@ -125,7 +128,7 @@ pub struct Detail {
 
 /// One dependency edge plus the dependency's own current status, so `board-show`/
 /// `GET /api/tasks/{id}` can explain *why* a task can't `run` yet without a second lookup.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DependencyStatus {
     pub id: String,
     pub status: String,
