@@ -73,9 +73,9 @@ Commands automatically share state with a running local forge (`clatterforge ser
 
 - Default: auto-detect local `serve`, else direct local access
 - `--local`: force direct local state even when `serve` is running
-- `--url <URL>` or `--remote <PROFILE>`: strict HTTP mode — **fails closed** on auth failure (exit `6`) or unreachable host; never silently falls back to local state
+- `--url <URL>` or `--remote <PROFILE>` (passed before the subcommand so `deliver push --remote <git-remote>` stays unambiguous): strict HTTP mode — **fails closed** on auth failure (exit `6`) or unreachable host; never silently falls back to local state
 
-Local-only infrastructure subcommands (`host`, `inference`, `policy`, `lease`, `session`, `agentlet`, `spark`, `store`, etc.) refuse `--url` / `--remote` explicitly.
+Infrastructure subcommands without HTTP routes (`host`, `inference`, `policy`, `grant`, `session`, `agentlet`, `spark`, `deliver`, `race`, `store`, etc.) refuse `--url` / `--remote` explicitly. (`lease`, `stop`, `resume`, `status`, `show`, `diff`, `logs <TASK>`, `approve`, `run`, `review`, `retry`, `cancel`, `reconcile`, and `apply` work over HTTP too.)
 
 ## Daily-driver workflow
 
@@ -83,8 +83,9 @@ Local-only infrastructure subcommands (`host`, `inference`, `policy`, `lease`, `
 # 1. Inspect environment, state resolution, config, CLIs, and sandbox readiness (read-only)
 clforge doctor
 
-# 2. Initialize a repository workflow profile once
-clforge init --repo /path/to/repo
+# 2. Enter the repository and initialize a workflow profile once
+cd /path/to/repo
+clforge init --repo .
 
 # 3. Queue a task (profile auto-detected from current Git checkout when omitted)
 clforge new "Add widget parser" --accept "Unit tests pass"
@@ -108,16 +109,20 @@ clforge review <TASK> --accept
 clforge apply <TASK>
 clforge deliver commit <TASK> --branch feat/widget
 
-# 9. Emergency stop / recovery
+# 9. Emergency stop / recovery (marks a task with a confirmed-dead owner as unknown)
 clforge stop --reason "halting"
 clforge stop status
 clforge resume --reason "clear"
-clforge reconcile <TASK> --resolution <outcome>
+clforge reconcile <TASK>
 ```
 
 ### Guardrails
 
-- **Digest & revision binding:** In non-interactive scripts or with `--json`, `approve`, `review`, `cancel`, `reconcile`, `apply`, and `deliver commit` require explicit `--revision` and `--digest` (exit `2` otherwise); `run` requires explicit `--revision`. Interactive TTY terminals summarize what is being authorized and ask `[y/N]` (exit `130` on decline).
+- **Digest & revision binding:** In non-interactive scripts or with `--json`:
+  - `approve`, `review`, and `apply` require both `--revision` and `--digest` (exit `2` otherwise).
+  - `run`, `retry`, `cancel`, and `reconcile` require `--revision` (no `--digest`).
+  - `deliver commit` requires `--digest` (no `--revision`).
+  Interactive TTY terminals summarize what is being authorized and ask `[y/N]` (exit `130` on decline).
 - **Separate verdicts:** `show` prints `process`, `verification`, and `review` outcomes independently.
 - **Colors:** Supports semantic ANSI colors and disables them automatically under `--json`, `--no-color`, `NO_COLOR`, or non-TTY stdout.
 

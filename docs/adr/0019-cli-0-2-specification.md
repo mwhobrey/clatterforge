@@ -106,7 +106,7 @@ CLI state discovery aligns with the installed desktop application (see ADR 0018)
 
 A user-level `cli.toml` stored in the platform configuration/state directory holds:
 
-- Default operator identity (`actor`), used only when `--by` is not supplied. Fallback chain: `--by` -> `cli.toml` `actor` -> `git config user.name` -> OS username. Never silently hardcode `'operator'` (`#82`).
+- Default operator identity (`actor`), used only when `--by` or `CLATTERFORGE_ACTOR` is not supplied. Precedence chain: `--by` -> `CLATTERFORGE_ACTOR` -> `cli.toml` `actor` -> `git config user.name` -> OS username. Never silently hardcode `'operator'` (`#82`).
 - Named remote forge profiles (`[remotes.<name>]` with `url` and `token_file` path, avoiding plaintext credentials inside project repositories).
 - Display preferences (color, default preview bytes).
 
@@ -126,11 +126,11 @@ The CLI uses a shared client abstraction (`Local` vs. `Http` over `src/serve.rs`
   - `0` — Success (for `run`, both the worker process and independent verification succeeded and the task reached `awaiting_review`).
   - `1` — General, infrastructure, or I/O error.
   - `2` — CLI usage or argument validation error.
-  - `3` — Worker process failed, timed out, cancelled, or landed in `unknown`.
+  - `3` — Worker process failed, timed out, or landed in `unknown` (note: legacy `store run` reports generic exit `1` on attempt failure).
   - `4` — Independent verification failed (distinct from worker failure).
   - `5` — Precondition or concurrency refusal (stale revision `409`, digest mismatch, repository drift, repository lease busy, global stop active, or unmet dependency).
   - `6` — Authentication, authorization, or standing-policy refusal (`401`/`403`).
-  - `130` — Interrupted by signal (`SIGINT`) or declined interactive confirmation.
+  - `130` — Interrupted by signal (`SIGINT`), declined interactive confirmation, or cancelled run (`status == "cancelled"`).
 
 ## Complete legacy compatibility mapping (`src/main.rs` -> 0.2.0)
 

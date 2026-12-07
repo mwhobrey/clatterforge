@@ -122,7 +122,13 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           scripts/release/build-cli.ps1 -TargetRoot target\installer -OutDir dist/release -Version $env:VERSION -SkipBuild
-          python scripts/release/smoke-cli.py target/installer/release
+          $zip = Get-ChildItem dist/release -Filter 'clatterforge-cli-*.zip' | Select-Object -First 1
+          if (-not $zip) { throw 'standalone CLI zip not found in dist/release' }
+          $extract = Join-Path $env:RUNNER_TEMP 'smoke-cli-win'
+          if (Test-Path $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }
+          Expand-Archive -Path $zip.FullName -DestinationPath $extract -Force
+          python scripts/release/smoke-cli.py $extract
+          Remove-Item -LiteralPath $extract -Recurse -Force
       - name: Apple notarization key
         if: startsWith(matrix.name, 'macos')
         shell: bash
@@ -166,7 +172,16 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           sh scripts/release/build-cli.sh --target-root target/installer --out-dir dist/release --version "$VERSION" --skip-build
-          python3 scripts/release/smoke-cli.py target/installer/release
+          tarball=$(ls dist/release/clatterforge-cli-*.tar.gz | head -n 1)
+          [ -n "$tarball" ] || { echo 'standalone CLI tarball not found' >&2; exit 1; }
+          extract="$RUNNER_TEMP/smoke-cli-unix"
+          rm -rf "$extract"
+          mkdir -p "$extract"
+          tar -xzf "$tarball" -C "$extract"
+          bin_dir=$(find "$extract" -maxdepth 2 -type d -name bin | head -n 1)
+          [ -n "$bin_dir" ] || { echo 'extracted bin dir not found' >&2; exit 1; }
+          python3 scripts/release/smoke-cli.py "$bin_dir"
+          rm -rf "$extract"
       # Installing is not evidence the app works: install what was just built and smoke-test it
       # (backend, frontend, one UI interaction) before anything is uploaded. See docs/RELEASE.md.
       - name: Smoke-test the installed Windows app

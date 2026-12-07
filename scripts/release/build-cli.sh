@@ -55,9 +55,8 @@ ln -s clatterforge "$payload_dir/bin/clforge"
 ln -s clatterforge "$payload_dir/bin/clatter"
 
 for notice in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
-    if [ -f "$repo/$notice" ]; then
-        cp "$repo/$notice" "$payload_dir/$notice"
-    fi
+    [ -f "$repo/$notice" ] || { echo "Required notice file missing: $repo/$notice" >&2; exit 1; }
+    cp "$repo/$notice" "$payload_dir/$notice"
 done
 
 cat > "$payload_dir/install-cli.sh" <<'EOF'

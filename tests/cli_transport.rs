@@ -28,14 +28,45 @@ fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_clatterforge"))
 }
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
 fn run_cli(state: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(bin());
     cmd.arg("--state").arg(state).args(args);
-    cmd.env_remove("CLATTERFORGE_TOKEN");
+    cmd.env_remove("CLATTERFORGE_TOKEN")
+        .env_remove("CLATTERFORGE_CONFIG")
+        .env_remove("CONDUCTOR_STATE");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
     cmd.output().unwrap()
+}
+
+fn setup_git_cmd(repo: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.env(
+        "GIT_CONFIG_GLOBAL",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+    )
+    .env(
+        "GIT_CONFIG_SYSTEM",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+    )
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .arg("-C")
+    .arg(repo);
+    cmd
 }
 
 fn setup_repo(root: &Path) -> PathBuf {
@@ -45,31 +76,19 @@ fn setup_repo(root: &Path) -> PathBuf {
         vec!["init", "-b", "main"],
         vec!["config", "core.autocrlf", "false"],
     ] {
-        assert!(
-            Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(&args)
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(setup_git_cmd(&repo).args(&args).status().unwrap().success());
     }
     fs::write(repo.join("README.md"), "# fixture\n").unwrap();
     fs::write(repo.join("AGENTS.md"), "Keep scope small.\n").unwrap();
     assert!(
-        Command::new("git")
-            .arg("-C")
-            .arg(&repo)
+        setup_git_cmd(&repo)
             .args(["add", "."])
             .status()
             .unwrap()
             .success()
     );
     assert!(
-        Command::new("git")
-            .arg("-C")
-            .arg(&repo)
+        setup_git_cmd(&repo)
             .args([
                 "-c",
                 "user.name=Fixture",
@@ -90,31 +109,52 @@ fn setup_repo(root: &Path) -> PathBuf {
     repo
 }
 
+fn http_health_ok(port: u16) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(300),
+    ) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let req =
+        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200")
+}
+
 fn spawn_serve(state: &Path, port: u16) -> ServerGuard {
-    let child = Command::new(bin())
-        .arg("--state")
+    let mut cmd = Command::new(bin());
+    cmd.arg("--state")
         .arg(state)
+        .env_remove("CLATTERFORGE_CONFIG")
+        .env_remove("CONDUCTOR_STATE")
         .args(["serve", "--port", &port.to_string()])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let guard = ServerGuard { child };
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     let token_path = state.join("serve-token");
     loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("serve exited prematurely with {status}");
+        }
         if token_path.is_file()
             && fs::read_to_string(&token_path)
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false)
-            && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+            && http_health_ok(port)
         {
             break;
         }
         assert!(Instant::now() < deadline, "serve did not start in time");
         std::thread::sleep(Duration::from_millis(50));
     }
-    guard
+    ServerGuard { child }
 }
 
 #[test]
@@ -169,10 +209,33 @@ fn hybrid_transport_auto_discovers_local_serve_and_enforces_fail_closed_http_mod
     let doc_local_json: serde_json::Value = serde_json::from_slice(&doc_local.stdout).unwrap();
     assert_eq!(doc_local_json["transport"]["mode"], "local");
 
-    // 3. Full approve -> run -> review lifecycle over auto-discovered HTTP transport.
+    // 3. Full approve -> run -> review lifecycle pinned over explicit HTTP `--url`,
+    //    plus wrong-digest precondition exit code 5 and stale-revision exit code 5.
+    let url = format!("http://127.0.0.1:{port}");
+    let wrong_digest = run_cli(
+        &state,
+        &[
+            "--url",
+            &url,
+            "--json",
+            "--by",
+            "Fixture Operator",
+            "approve",
+            &task.id,
+            "--revision",
+            "1",
+            "--digest",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        ],
+        &[],
+    );
+    assert_eq!(wrong_digest.status.code(), Some(5));
+
     let approved = run_cli(
         &state,
         &[
+            "--url",
+            &url,
             "--json",
             "--by",
             "Fixture Operator",
@@ -194,10 +257,18 @@ fn hybrid_transport_auto_discovers_local_serve_and_enforces_fail_closed_http_mod
     assert_eq!(approved_json["status"], "approved");
 
     // Stale revision over HTTP returns exit code 5 (PreconditionRefused).
-    let stale = run_cli(&state, &["--json", "run", &task.id, "--revision", "1"], &[]);
+    let stale = run_cli(
+        &state,
+        &["--url", &url, "--json", "run", &task.id, "--revision", "1"],
+        &[],
+    );
     assert_eq!(stale.status.code(), Some(5));
 
-    let ran = run_cli(&state, &["--json", "run", &task.id, "--revision", "2"], &[]);
+    let ran = run_cli(
+        &state,
+        &["--url", &url, "--json", "run", &task.id, "--revision", "2"],
+        &[],
+    );
     assert!(
         ran.status.success(),
         "{}",
@@ -211,6 +282,8 @@ fn hybrid_transport_auto_discovers_local_serve_and_enforces_fail_closed_http_mod
     let reviewed = run_cli(
         &state,
         &[
+            "--url",
+            &url,
             "--json",
             "--by",
             "Fixture Operator",
@@ -233,7 +306,6 @@ fn hybrid_transport_auto_discovers_local_serve_and_enforces_fail_closed_http_mod
     assert_eq!(reviewed_json["status"], "accepted");
 
     // 4. Wrong token with explicit `--url` fails closed with exit code 6 (AuthRefused).
-    let url = format!("http://127.0.0.1:{port}");
     let bad_auth = run_cli(
         &state,
         &["--url", &url, "--json", "status"],

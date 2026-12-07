@@ -188,6 +188,32 @@ fn fake_last_previews(
             max_bytes,
         ));
     }
+    if let Some(proc_receipt) = attempt.process_receipt.as_ref()
+        && task.status != FakeStatus::Running
+    {
+        if proc_receipt.stdout.total_bytes > 0
+            && let Some(p) = read_preview(
+                "execution stdout",
+                &proc_receipt.stdout.artifact.path,
+                proc_receipt.stdout.total_bytes,
+                proc_receipt.stdout.truncated,
+                max_bytes,
+            )
+        {
+            previews.push(p);
+        }
+        if proc_receipt.stderr.total_bytes > 0
+            && let Some(p) = read_preview(
+                "execution stderr",
+                &proc_receipt.stderr.artifact.path,
+                proc_receipt.stderr.total_bytes,
+                proc_receipt.stderr.truncated,
+                max_bytes,
+            )
+        {
+            previews.push(p);
+        }
+    }
     if let Some(process_receipt) = attempt
         .receipt
         .as_ref()
@@ -310,8 +336,7 @@ fn agent_last_previews(
     if let Some(receipt) = &task.execution
         && task.status != AgentStatus::Running
     {
-        if task.verification.is_none()
-            && receipt.stdout.total_bytes > 0
+        if receipt.stdout.total_bytes > 0
             && let Some(p) = read_preview(
                 "execution stdout",
                 &receipt.stdout.artifact.path,

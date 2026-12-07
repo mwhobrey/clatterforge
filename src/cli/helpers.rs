@@ -83,8 +83,28 @@ impl CliContext {
         )
     }
 
+    pub fn client_with_timeout(&self, timeout: std::time::Duration) -> Result<ForgeClient> {
+        ForgeClient::connect_with_timeout(
+            &self.state,
+            &self.config,
+            self.url.as_deref(),
+            self.remote.as_deref(),
+            self.local,
+            timeout,
+        )
+    }
+
     pub fn ensure_local(&self, command_name: &str) -> Result<()> {
-        ensure_local_only_allowed(self.url.as_deref(), self.remote.as_deref(), command_name)
+        let active_default = if self.local {
+            None
+        } else {
+            self.config.default_remote.as_deref()
+        };
+        ensure_local_only_allowed(
+            self.url.as_deref(),
+            self.remote.as_deref().or(active_default),
+            command_name,
+        )
     }
 }
 
@@ -1446,10 +1466,25 @@ pub fn run_spark_create(
         by,
     )?;
     if ctx.json {
-        print_pretty_json(&enrollment)?;
-    } else {
-        println!("{}", render_enrollment(&enrollment));
+        match token_file {
+            Some(path) => {
+                std::fs::write(path, &token)
+                    .with_context(|| format!("write credential to {}", path.display()))?;
+                eprintln!("credential written to {} (not printed)", path.display());
+                return print_pretty_json(&serde_json::json!({
+                    "enrollment": enrollment,
+                    "token_file": path,
+                }));
+            }
+            None => {
+                return print_pretty_json(&serde_json::json!({
+                    "enrollment": enrollment,
+                    "token": token,
+                }));
+            }
+        }
     }
+    println!("{}", render_enrollment(&enrollment));
     emit_credential(&token, token_file)
 }
 
@@ -1496,10 +1531,25 @@ pub fn run_spark_rotate(
     let by = ctx.require_by()?;
     let (enrollment, token) = Enrollments::open(&ctx.state)?.rotate_credential(client, by)?;
     if ctx.json {
-        print_pretty_json(&enrollment)?;
-    } else {
-        println!("{}", render_enrollment(&enrollment));
+        match token_file {
+            Some(path) => {
+                std::fs::write(path, &token)
+                    .with_context(|| format!("write credential to {}", path.display()))?;
+                eprintln!("credential written to {} (not printed)", path.display());
+                return print_pretty_json(&serde_json::json!({
+                    "enrollment": enrollment,
+                    "token_file": path,
+                }));
+            }
+            None => {
+                return print_pretty_json(&serde_json::json!({
+                    "enrollment": enrollment,
+                    "token": token,
+                }));
+            }
+        }
     }
+    println!("{}", render_enrollment(&enrollment));
     emit_credential(&token, token_file)
 }
 
@@ -1914,8 +1964,14 @@ pub fn classify_run_exit_code(detail: &crate::board::Detail) -> ExitCode {
     if status == "cancelled" {
         return ExitCode::Cancelled;
     }
-    if status == "failed" {
-        if let Some(last) = detail.attempts.last()
+    if let Some(last) = detail.attempts.last() {
+        if let Some(verif) = last.verification_outcome.as_deref()
+            && !matches!(verif, "pass" | "passed" | "ok" | "succeeded")
+        {
+            return ExitCode::VerificationFailed;
+        }
+        if last.execution_outcome.is_some()
+            && status == "failed"
             && last
                 .outcome
                 .as_deref()
@@ -1923,13 +1979,13 @@ pub fn classify_run_exit_code(detail: &crate::board::Detail) -> ExitCode {
         {
             return ExitCode::VerificationFailed;
         }
-        if detail
-            .task_error
-            .as_deref()
-            .is_some_and(|e| e.to_ascii_lowercase().contains("verif"))
-        {
-            return ExitCode::VerificationFailed;
-        }
+    }
+    if detail
+        .task_error
+        .as_deref()
+        .is_some_and(|e| e.to_ascii_lowercase().contains("verif"))
+    {
+        return ExitCode::VerificationFailed;
     }
     ExitCode::WorkerFailed
 }

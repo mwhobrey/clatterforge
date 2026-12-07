@@ -27,7 +27,13 @@ if (-not $Version) {
     }
 }
 if (-not $TargetRoot) { $TargetRoot = Join-Path $repo 'target\cli-release' }
+if (-not [IO.Path]::IsPathRooted($TargetRoot)) {
+    $TargetRoot = [IO.Path]::GetFullPath((Join-Path (Get-Location).Path $TargetRoot))
+}
 if (-not $OutDir) { $OutDir = Join-Path $repo "dist\cli\$Version" }
+if (-not [IO.Path]::IsPathRooted($OutDir)) {
+    $OutDir = [IO.Path]::GetFullPath((Join-Path (Get-Location).Path $OutDir))
+}
 
 $bins = @('clatterforge', 'clforge', 'clatter')
 $releaseDir = Join-Path $TargetRoot 'release'
@@ -71,9 +77,10 @@ try {
     }
     foreach ($notice in 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md') {
         $src = Join-Path $repo $notice
-        if (Test-Path -LiteralPath $src) {
-            Copy-Item $src $payloadDir -Force
+        if (-not (Test-Path -LiteralPath $src)) {
+            throw "Required notice file missing: $src (run `python scripts/collect-third-party-notices.py` if needed)"
         }
+        Copy-Item $src $payloadDir -Force
     }
 
     $installScript = @'
@@ -114,7 +121,7 @@ foreach ($b in $bins) {
 if (-not $NoPath) {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $parts = @()
-    if ($userPath) { $parts = $userPath -split ';' | Where-Object { $_ } }
+    if ($userPath) { $parts = @($userPath -split ';' | Where-Object { $_ }) }
     if ($parts -notcontains $InstallDir) {
         [Environment]::SetEnvironmentVariable('Path', (($parts + $InstallDir) -join ';'), 'User')
         if ($env:Path -notlike "*$InstallDir*") {

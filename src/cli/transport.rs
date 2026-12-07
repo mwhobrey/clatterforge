@@ -96,15 +96,33 @@ impl ForgeClient {
 
     /// Connect using ADR 0019 hybrid transport precedence:
     /// 1. `--local` -> direct local `TaskService`.
-    /// 2. `--url` or `--remote` -> HTTP only (fail closed; never falls back locally).
-    /// 3. Default -> probe local `http://127.0.0.1:<local_port>/health` + `<state>/serve-token`;
-    ///    use HTTP if healthy and token is present, else fall back to direct local state.
+    /// 2. `--url`, `--remote`, or `cli.toml` `default_remote` -> HTTP only (fail closed).
+    /// 3. Default -> probe local `http://127.0.0.1:<local_port>/health` (verifying `state_id`) +
+    ///    `<state>/serve-token`; use HTTP if healthy and matching, else fall back locally.
     pub fn connect(
         state_dir: &Path,
         config: &CliConfig,
         explicit_url: Option<&str>,
         explicit_remote: Option<&str>,
         force_local: bool,
+    ) -> Result<Self> {
+        Self::connect_with_timeout(
+            state_dir,
+            config,
+            explicit_url,
+            explicit_remote,
+            force_local,
+            Duration::from_secs(600),
+        )
+    }
+
+    pub fn connect_with_timeout(
+        state_dir: &Path,
+        config: &CliConfig,
+        explicit_url: Option<&str>,
+        explicit_remote: Option<&str>,
+        force_local: bool,
+        timeout: Duration,
     ) -> Result<Self> {
         if force_local {
             return Ok(Self::local_only(state_dir.to_path_buf()));
@@ -113,10 +131,10 @@ impl ForgeClient {
         if let Some(url) = explicit_url {
             let base = normalize_base_url(url);
             let token = read_token_for_url(state_dir, &base);
-            return Self::new_http(state_dir.to_path_buf(), base, token);
+            return Self::new_http(state_dir.to_path_buf(), base, token, timeout);
         }
 
-        if let Some(profile_name) = explicit_remote {
+        if let Some(profile_name) = explicit_remote.or(config.default_remote.as_deref()) {
             let profile = config
                 .remotes
                 .get(profile_name)
@@ -126,21 +144,32 @@ impl ForgeClient {
                 None => env_token(),
             };
             let base = normalize_base_url(&profile.url);
-            return Self::new_http(state_dir.to_path_buf(), base, token);
+            return Self::new_http(state_dir.to_path_buf(), base, token, timeout);
         }
 
         let port = config.local_port.unwrap_or(8787);
         let base = format!("http://127.0.0.1:{port}");
         if let Some(token) = read_serve_token(state_dir) {
-            let client = build_http_client(Duration::from_secs(600))?;
+            let expected_state = crate::serve::state_fingerprint(state_dir);
+            let client = build_http_client(timeout, true)?;
             let runtime = build_runtime()?;
             let healthy = runtime.block_on(async {
-                let resp = client
+                let Ok(resp) = client
                     .get(format!("{base}/health"))
                     .timeout(Duration::from_millis(300))
                     .send()
-                    .await;
-                matches!(resp, Ok(r) if r.status().is_success())
+                    .await
+                else {
+                    return false;
+                };
+                if !resp.status().is_success() {
+                    return false;
+                }
+                let Ok(val) = resp.json::<serde_json::Value>().await else {
+                    return false;
+                };
+                val.get("status").and_then(|s| s.as_str()) == Some("ok")
+                    && val.get("state_id").and_then(|s| s.as_str()) == Some(expected_state.as_str())
             });
             if healthy {
                 return Ok(Self {
@@ -158,8 +187,13 @@ impl ForgeClient {
         Ok(Self::local_only(state_dir.to_path_buf()))
     }
 
-    fn new_http(state_dir: PathBuf, base_url: String, token: Option<String>) -> Result<Self> {
-        let client = build_http_client(Duration::from_secs(600))?;
+    fn new_http(
+        state_dir: PathBuf,
+        base_url: String,
+        token: Option<String>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let client = build_http_client(timeout, is_loopback_url(&base_url))?;
         let runtime = build_runtime()?;
         Ok(Self {
             state_dir,
@@ -341,16 +375,41 @@ impl ForgeClient {
             TransportBackend::Local => TaskService::open(&self.state_dir)?
                 .run(id, revision)
                 .map_err(map_local_error),
-            TransportBackend::Http { .. } => {
+            TransportBackend::Http {
+                base_url,
+                token,
+                client,
+                runtime,
+            } => {
                 #[derive(Serialize)]
                 struct Body {
                     revision: u64,
                 }
                 let encoded = encode_path_segment(id);
-                let detail: Detail =
-                    self.http_post(&format!("/api/tasks/{encoded}/run"), &Body { revision })?;
-                let succeeded = detail_run_succeeded(&detail);
-                Ok(RunOutcome { detail, succeeded })
+                let url = format!("{base_url}/api/tasks/{encoded}/run");
+                runtime.block_on(async {
+                    let mut req = client.post(&url).json(&Body { revision });
+                    if let Some(tok) = token {
+                        req = req.bearer_auth(tok);
+                    }
+                    let resp = req
+                        .send()
+                        .await
+                        .with_context(|| format!("request POST {url} failed"))?;
+                    let header_succeeded = resp
+                        .headers()
+                        .get("x-clatterforge-run-succeeded")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| match v {
+                            "true" => Some(true),
+                            "false" => Some(false),
+                            _ => None,
+                        });
+                    let detail: Detail = decode_http_response(resp).await?;
+                    let succeeded =
+                        header_succeeded.unwrap_or_else(|| detail_run_succeeded(&detail));
+                    Ok(RunOutcome { detail, succeeded })
+                })
             }
         }
     }
@@ -816,21 +875,16 @@ fn read_serve_token(state_dir: &Path) -> Option<String> {
 }
 
 fn is_loopback_url(base: &str) -> bool {
-    let rest = base
-        .strip_prefix("http://")
-        .or_else(|| base.strip_prefix("https://"))
-        .unwrap_or(base);
-    let host_port = rest.split('/').next().unwrap_or(rest);
-    let host = if host_port.starts_with('[') {
-        host_port
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
-    } else {
-        host_port.split(':').next().unwrap_or(host_port)
+    let Ok(url) = reqwest::Url::parse(base) else {
+        return false;
     };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+    )
 }
 
 fn read_token_for_url(state_dir: &Path, base: &str) -> Option<String> {
@@ -843,12 +897,14 @@ fn read_token_for_url(state_dir: &Path, base: &str) -> Option<String> {
     })
 }
 
-fn build_http_client(timeout: Duration) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+fn build_http_client(timeout: Duration, no_proxy: bool) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(2))
-        .timeout(timeout)
-        .build()
-        .context("build HTTP client")
+        .timeout(timeout);
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().context("build HTTP client")
 }
 
 fn build_runtime() -> Result<tokio::runtime::Runtime> {
@@ -914,6 +970,7 @@ pub fn is_precondition_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("revision conflict")
         || lower.contains("digest mismatch")
+        || lower.contains("does not match")
         || lower.contains("approval digest")
         || lower.contains("evidence digest")
         || lower.contains("plan digest")
@@ -924,6 +981,14 @@ pub fn is_precondition_message(msg: &str) -> bool {
         || lower.contains("dependency")
         || lower.contains("drift")
         || lower.contains("base moved from")
+        || lower.contains("repository changed since")
+        || lower.contains("cannot approve")
+        || lower.contains("cannot review")
+        || lower.contains("cannot cancel")
+        || lower.contains("cannot integrate")
+        || lower.contains("cannot reconcile")
+        || lower.contains("cannot retry")
+        || lower.contains("must be accepted before")
 }
 
 fn encode_path_segment(s: &str) -> String {
@@ -949,4 +1014,35 @@ pub fn ensure_local_only_allowed(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_check_uses_parsed_host_and_rejects_userinfo_bypass() {
+        assert!(is_loopback_url("http://127.0.0.1:8787"));
+        assert!(is_loopback_url("http://localhost:8787"));
+        assert!(is_loopback_url("http://[::1]:8787"));
+        assert!(!is_loopback_url(
+            "http://localhost:secret@evil.example:8787"
+        ));
+        assert!(!is_loopback_url("https://forge.example.invalid:8443"));
+        assert!(!is_loopback_url("not a url"));
+    }
+
+    #[test]
+    fn precondition_matcher_catches_digest_mismatch() {
+        assert!(is_precondition_message(
+            "assignment digest does not match reviewed assignment"
+        ));
+        let err = map_local_error(anyhow::anyhow!(
+            "assignment digest does not match reviewed assignment"
+        ));
+        assert_eq!(
+            err.downcast_ref::<ExitError>().unwrap().code,
+            ExitCode::PreconditionRefused
+        );
+    }
 }

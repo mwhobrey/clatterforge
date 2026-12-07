@@ -94,23 +94,18 @@ impl Printer {
     pub fn format_detail(&self, detail: &Detail) -> String {
         let mut out = board::render_detail(detail);
         let (process_verdict, verification_verdict) = match detail.attempts.last() {
-            Some(last) => {
-                let outcome = last.outcome.as_deref().unwrap_or(detail.status.as_str());
-                let proc_str = if outcome.contains("verification") || outcome == "awaiting_review" {
-                    "exited (see attempt outcome)".to_string()
-                } else {
-                    outcome.to_string()
-                };
-                let ver_str = match detail.status.as_str() {
-                    "awaiting_review" | "accepted" | "rejected" => "passed".to_string(),
-                    _ if outcome.contains("verification") || outcome.contains("verify") => {
-                        format!("failed ({outcome})")
-                    }
-                    "verifying" => "in_progress".to_string(),
-                    _ => "not_passed / pending".to_string(),
-                };
-                (proc_str, ver_str)
-            }
+            Some(last) => match (&last.execution_outcome, &last.verification_outcome) {
+                (Some(exec), Some(verif)) => (exec.clone(), verif.clone()),
+                (Some(exec), None) => (exec.clone(), "not_run / pending".to_string()),
+                (None, Some(verif)) => ("unavailable".to_string(), verif.clone()),
+                (None, None) => {
+                    let combined = last.outcome.as_deref().unwrap_or(detail.status.as_str());
+                    (
+                        format!("unavailable (combined outcome: {combined})"),
+                        format!("unavailable (combined outcome: {combined})"),
+                    )
+                }
+            },
             None => ("not_run".to_string(), "not_run".to_string()),
         };
         let review_verdict = match detail.accepted {
@@ -131,7 +126,10 @@ impl Printer {
             "{}\n  process:      {}\n  verification: {}\n  review:       {}\n",
             self.bold("verdicts:"),
             process_verdict,
-            if verification_verdict == "passed" {
+            if matches!(
+                verification_verdict.as_str(),
+                "pass" | "passed" | "ok" | "succeeded"
+            ) {
                 self.teal(&verification_verdict)
             } else {
                 verification_verdict
