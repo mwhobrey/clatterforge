@@ -48,7 +48,7 @@ $frontendDist = '../../target/installer-desktop/dx/clatterforge-gui/release/web/
 $override = [ordered]@{
     build = [ordered]@{ frontendDist = $frontendDist }
     bundle = [ordered]@{
-        externalBin = @('binaries/clatterforge')
+        externalBin = @('binaries/clatterforge', 'binaries/clforge', 'binaries/clatter')
         resources = @{ "$webDist\" = 'ui/' }
         createUpdaterArtifacts = (-not $SkipUpdater)
     }
@@ -91,14 +91,19 @@ try {
     Pop-Location
     $env:RUSTFLAGS = $savedRustFlags
 }
-$backend = Join-Path $env:CARGO_TARGET_DIR 'release\clatterforge.exe'
-if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($backend)) -match '(?i)vcruntime140|msvcp140') {
-    throw "$backend imports the Visual C++ runtime DLLs; it would not start on a clean Windows install."
-}
 $triple = ((rustc -vV) | Select-String '^host: ').ToString().Substring(6).Trim()
 $binaries = Join-Path $tauriDir 'binaries'
 New-Item -ItemType Directory -Force -Path $binaries | Out-Null
-Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release\clatterforge.exe') (Join-Path $binaries "clatterforge-$triple.exe") -Force
+foreach ($cliBin in 'clatterforge', 'clforge', 'clatter') {
+    $srcExe = Join-Path $env:CARGO_TARGET_DIR "release\$cliBin.exe"
+    if (-not (Test-Path -LiteralPath $srcExe)) {
+        throw "Expected CLI binary missing: $srcExe"
+    }
+    if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($srcExe)) -match '(?i)vcruntime140|msvcp140') {
+        throw "$srcExe imports the Visual C++ runtime DLLs; it would not start on a clean Windows install."
+    }
+    Copy-Item $srcExe (Join-Path $binaries "$cliBin-$triple.exe") -Force
+}
 
 Write-Host "== desktop app and installer"
 $overrideFile = Join-Path ([IO.Path]::GetTempPath()) "clatterforge-release-$([guid]::NewGuid()).json"

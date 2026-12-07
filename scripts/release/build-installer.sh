@@ -65,7 +65,7 @@ path, skip, release_config, web_dist = sys.argv[1], sys.argv[2] == '1', sys.argv
 override = {
     'build': {'frontendDist': web_dist},
     'bundle': {
-        'externalBin': ['binaries/clatterforge'],
+        'externalBin': ['binaries/clatterforge', 'binaries/clforge', 'binaries/clatter'],
         'resources': {web_dist + '/': 'ui/'},
         'createUpdaterArtifacts': not skip,
     },
@@ -84,7 +84,9 @@ CARGO_TARGET_DIR=$target_root/installer cargo build --release --locked -p clatte
     --manifest-path "$repo/Cargo.toml"
 triple=$(rustc -vV | sed -n 's/^host: //p')
 mkdir -p "$tauri_dir/binaries"
-cp "$target_root/installer/release/clatterforge" "$tauri_dir/binaries/clatterforge-$triple"
+for cli_bin in clatterforge clforge clatter; do
+    cp "$target_root/installer/release/$cli_bin" "$tauri_dir/binaries/$cli_bin-$triple"
+done
 
 echo '== desktop app and bundles'
 if [ "$os_name" = Darwin ]; then
