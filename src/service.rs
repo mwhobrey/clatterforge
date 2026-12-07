@@ -38,7 +38,7 @@ pub struct TaskService {
 /// per-task refusal) - recorded rather than treated as this call's own failure, the same
 /// distinction `autonomy::hold_my_beer::run` draws between an expected business refusal
 /// and a genuine infrastructure error.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct StopAllOutcome {
     pub state: StopState,
     pub cancelled: Vec<String>,

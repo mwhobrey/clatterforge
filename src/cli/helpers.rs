@@ -15,7 +15,7 @@ use crate::{
     },
     cli::{
         output::{Printer, print_pretty_json},
-        transport::{ExitCode, ExitError, ForgeClient},
+        transport::{ExitCode, ExitError, ForgeClient, ensure_local_only_allowed},
     },
     cli_config::{self, CliConfig},
     codex::{CodexPolicy, Executable, PinnedCommand},
@@ -72,8 +72,18 @@ impl CliContext {
         Ok(cli_config::resolve_actor(self.by.as_deref(), &self.config, cwd)?.name)
     }
 
-    pub fn client(&self) -> ForgeClient {
-        ForgeClient::local_only(self.state.clone())
+    pub fn client(&self) -> Result<ForgeClient> {
+        ForgeClient::connect(
+            &self.state,
+            &self.config,
+            self.url.as_deref(),
+            self.remote.as_deref(),
+            self.local,
+        )
+    }
+
+    pub fn ensure_local(&self, command_name: &str) -> Result<()> {
+        ensure_local_only_allowed(self.url.as_deref(), self.remote.as_deref(), command_name)
     }
 }
 
@@ -1210,22 +1220,19 @@ pub fn run_deliver_show(ctx: &CliContext, task: &str) -> Result<()> {
 
 pub fn run_integration_prepare(ctx: &CliContext, task: &str, worktree: bool) -> Result<()> {
     let by = ctx.require_by()?;
-    print_pretty_json(
-        &TaskService::open(&ctx.state)?.prepare_integration_with_target(
-            task,
-            by,
-            if worktree {
-                crate::integration::IntegrationTarget::Worktree
-            } else {
-                crate::integration::IntegrationTarget::Checkout
-            },
-        )?,
-    )
+    print_pretty_json(&ctx.client()?.prepare_integration(
+        task,
+        by,
+        if worktree {
+            crate::integration::IntegrationTarget::Worktree
+        } else {
+            crate::integration::IntegrationTarget::Checkout
+        },
+    )?)
 }
 
 pub fn run_integration_show(ctx: &CliContext, task: &str) -> Result<()> {
-    let service = TaskService::open(&ctx.state)?;
-    print_pretty_json(&service.detail(task, None)?.integration)
+    print_pretty_json(&ctx.client()?.detail(task, None)?.integration)
 }
 
 pub fn run_integration_apply_or_rollback(
@@ -1236,7 +1243,9 @@ pub fn run_integration_apply_or_rollback(
     rollback: bool,
 ) -> Result<()> {
     let by = ctx.require_by()?;
-    let d = TaskService::open(&ctx.state)?.integrate(task, revision, digest, by, rollback)?;
+    let d = ctx
+        .client()?
+        .integrate(task, revision, digest, by, rollback)?;
     print_pretty_json(&d)?;
     ensure!(
         d.integration
@@ -1801,13 +1810,13 @@ pub fn run_agent_reconcile(ctx: &CliContext, task: &str, revision: u64) -> Resul
 }
 
 pub fn run_board_depend(ctx: &CliContext, task: &str, on: &str) -> Result<()> {
-    ctx.client().add_dependency(task, on)?;
+    ctx.client()?.add_dependency(task, on)?;
     println!("recorded: {task} depends on {on}");
     Ok(())
 }
 
 pub fn run_board_leases(ctx: &CliContext) -> Result<()> {
-    let leases = ctx.client().leases()?;
+    let leases = ctx.client()?.leases()?;
     if ctx.json {
         print_pretty_json(&leases)?;
     } else if leases.is_empty() {
@@ -1828,13 +1837,13 @@ pub fn run_board_leases(ctx: &CliContext) -> Result<()> {
 
 pub fn run_board_leases_ack(ctx: &CliContext, resource: &str, reason: &str) -> Result<()> {
     let by = ctx.require_by()?;
-    ctx.client().acknowledge_lease(resource, by, reason)?;
+    ctx.client()?.acknowledge_lease(resource, by, reason)?;
     println!("acknowledged: {resource} released");
     Ok(())
 }
 
 pub fn run_board_delete(ctx: &CliContext, task: &str) -> Result<()> {
-    let deleted_id = ctx.client().delete_task(task)?;
+    let deleted_id = ctx.client()?.delete_task(task)?;
     if ctx.json {
         print_pretty_json(&serde_json::json!({"deleted_id": deleted_id}))
     } else {
@@ -1844,7 +1853,7 @@ pub fn run_board_delete(ctx: &CliContext, task: &str) -> Result<()> {
 }
 
 pub fn run_board_clear(ctx: &CliContext, scope: crate::service::ClearScope) -> Result<()> {
-    let outcome = ctx.client().clear_tasks(scope)?;
+    let outcome = ctx.client()?.clear_tasks(scope)?;
     if ctx.json {
         print_pretty_json(&outcome)?;
     } else {
@@ -1861,7 +1870,7 @@ pub fn run_board_clear(ctx: &CliContext, scope: crate::service::ClearScope) -> R
 }
 
 pub fn run_board(ctx: &CliContext) -> Result<()> {
-    let rows = ctx.client().board()?;
+    let rows = ctx.client()?.board()?;
     ctx.printer.print_board(&rows)
 }
 
@@ -1876,18 +1885,18 @@ pub fn run_board_show(
     } else {
         Some(preview_bytes)
     };
-    let detail = ctx.client().detail(task, preview)?;
+    let detail = ctx.client()?.detail(task, preview)?;
     ctx.printer.print_detail(&detail)
 }
 
 pub fn run_board_approve(ctx: &CliContext, task: &str, revision: u64, digest: &str) -> Result<()> {
     let by = ctx.require_by()?;
-    let detail = ctx.client().approve(task, revision, digest, by)?;
+    let detail = ctx.client()?.approve(task, revision, digest, by)?;
     ctx.printer.print_detail(&detail)
 }
 
 pub fn run_board_run(ctx: &CliContext, task: &str, revision: u64) -> Result<()> {
-    let outcome = ctx.client().run(task, revision)?;
+    let outcome = ctx.client()?.run(task, revision)?;
     ctx.printer.print_detail(&outcome.detail)?;
     if !outcome.succeeded {
         return Err(ExitError::new(
@@ -1925,12 +1934,12 @@ pub fn classify_run_exit_code(detail: &crate::board::Detail) -> ExitCode {
 }
 
 pub fn run_board_cancel(ctx: &CliContext, task: &str, revision: u64) -> Result<()> {
-    let detail = ctx.client().cancel(task, revision, ctx.by.as_deref())?;
+    let detail = ctx.client()?.cancel(task, revision, ctx.by.as_deref())?;
     ctx.printer.print_detail(&detail)
 }
 
 pub fn run_board_reconcile(ctx: &CliContext, task: &str, revision: u64) -> Result<()> {
-    let detail = ctx.client().reconcile(task, revision)?;
+    let detail = ctx.client()?.reconcile(task, revision)?;
     ctx.printer.print_detail(&detail)
 }
 
@@ -1944,7 +1953,7 @@ pub fn run_board_review(
 ) -> Result<()> {
     let by = ctx.require_by()?;
     let detail = ctx
-        .client()
+        .client()?
         .review_with_comments(task, revision, digest, by, accept, comments)?;
     ctx.printer.print_detail(&detail)
 }
@@ -1961,11 +1970,10 @@ pub fn run_board_retry(
     run: bool,
 ) -> Result<()> {
     let by = ctx.require_by()?;
-    let retried =
-        ctx.client()
-            .retry(task, revision, by, reset, from_step, extra_steps, guidance)?;
+    let client = ctx.client()?;
+    let retried = client.retry(task, revision, by, reset, from_step, extra_steps, guidance)?;
     if run {
-        let outcome = ctx.client().run(&retried.id, retried.revision)?;
+        let outcome = client.run(&retried.id, retried.revision)?;
         ctx.printer.print_detail(&outcome.detail)?;
         if !outcome.succeeded {
             return Err(ExitError::new(
@@ -1982,7 +1990,7 @@ pub fn run_board_retry(
 
 pub fn run_global_stop(ctx: &CliContext, reason: &str) -> Result<()> {
     let by = ctx.require_by()?;
-    let outcome = ctx.client().stop_all(by, reason)?;
+    let outcome = ctx.client()?.stop_all(by, reason)?;
     if ctx.json {
         return print_pretty_json(&outcome);
     }
@@ -2001,7 +2009,7 @@ pub fn run_global_stop(ctx: &CliContext, reason: &str) -> Result<()> {
 }
 
 pub fn run_global_stop_status(ctx: &CliContext) -> Result<()> {
-    let state = ctx.client().stop_state()?;
+    let state = ctx.client()?.stop_state()?;
     if ctx.json {
         print_pretty_json(&state)
     } else {
@@ -2012,7 +2020,7 @@ pub fn run_global_stop_status(ctx: &CliContext) -> Result<()> {
 
 pub fn run_global_resume(ctx: &CliContext, reason: &str) -> Result<()> {
     let by = ctx.require_by()?;
-    let state = ctx.client().resume(by, reason)?;
+    let state = ctx.client()?.resume(by, reason)?;
     if ctx.json {
         print_pretty_json(&state)
     } else {

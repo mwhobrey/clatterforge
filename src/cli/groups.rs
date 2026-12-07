@@ -76,23 +76,29 @@ pub fn handle_task(ctx: &CliContext, args: &TaskArgs) -> Result<()> {
         TaskCmd::Depend { task, on } => helpers::run_board_depend(ctx, task, on),
         TaskCmd::Delete { task } => helpers::run_board_delete(ctx, task),
         TaskCmd::Clear { scope } => helpers::run_board_clear(ctx, *scope),
-        TaskCmd::Plan(plan) => match &plan.command {
-            PlanCmd::Export { task, out } => {
-                helpers::run_workflow_plan_export(ctx, task, out.as_ref())
+        TaskCmd::Plan(plan) => {
+            ctx.ensure_local("task plan")?;
+            match &plan.command {
+                PlanCmd::Export { task, out } => {
+                    helpers::run_workflow_plan_export(ctx, task, out.as_ref())
+                }
+                PlanCmd::Import {
+                    task,
+                    revision,
+                    file,
+                    source,
+                } => helpers::run_workflow_plan_import(ctx, task, *revision, file, source),
             }
-            PlanCmd::Import {
-                task,
-                revision,
-                file,
-                source,
-            } => helpers::run_workflow_plan_import(ctx, task, *revision, file, source),
-        },
+        }
         TaskCmd::SandboxRequest {
             task,
             revision,
             level,
             reason,
-        } => helpers::run_sandbox_request(ctx, task, *revision, level, reason),
+        } => {
+            ctx.ensure_local("task sandbox-request")?;
+            helpers::run_sandbox_request(ctx, task, *revision, level, reason)
+        }
     }
 }
 

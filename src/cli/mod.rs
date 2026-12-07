@@ -347,22 +347,34 @@ fn run() -> Result<()> {
             ui_assets,
             rotate_token,
             allow_insecure_lan,
-        } => helpers::run_serve(
-            &ctx,
-            *bind,
-            *port,
-            ui_assets.as_ref(),
-            *rotate_token,
-            *allow_insecure_lan,
-        ),
+        } => {
+            ctx.ensure_local("serve")?;
+            helpers::run_serve(
+                &ctx,
+                *bind,
+                *port,
+                ui_assets.as_ref(),
+                *rotate_token,
+                *allow_insecure_lan,
+            )
+        }
         Commands::EdgeGateway {
             port,
             upstream,
             timeout_ms,
-        } => helpers::run_edge_gateway(*port, upstream, *timeout_ms),
-        Commands::McpServe => helpers::run_mcp_serve(&ctx),
+        } => {
+            ctx.ensure_local("edge-gateway")?;
+            helpers::run_edge_gateway(*port, upstream, *timeout_ms)
+        }
+        Commands::McpServe => {
+            ctx.ensure_local("mcp-serve")?;
+            helpers::run_mcp_serve(&ctx)
+        }
 
-        Commands::Init(args) => daily::handle_init(&ctx, args),
+        Commands::Init(args) => {
+            ctx.ensure_local("init")?;
+            daily::handle_init(&ctx, args)
+        }
         Commands::New(args) => daily::handle_new(&ctx, args),
         Commands::Status(args) => daily::handle_status(&ctx, args),
         Commands::Show(args) => daily::handle_show(&ctx, args),
@@ -382,18 +394,51 @@ fn run() -> Result<()> {
         Commands::Completions(args) => completions::run(args, &ctx.invoked_name),
 
         Commands::Task(args) => groups::handle_task(&ctx, args),
-        Commands::Profile(args) => groups::handle_profile(&ctx, args),
-        Commands::Preset(args) => groups::handle_preset(&ctx, args),
-        Commands::Agentlet(args) => groups::handle_agentlet(&ctx, args),
-        Commands::Race(args) => groups::handle_race(&ctx, args),
+        Commands::Profile(args) => {
+            ctx.ensure_local("profile")?;
+            groups::handle_profile(&ctx, args)
+        }
+        Commands::Preset(args) => {
+            ctx.ensure_local("preset")?;
+            groups::handle_preset(&ctx, args)
+        }
+        Commands::Agentlet(args) => {
+            ctx.ensure_local("agentlet")?;
+            groups::handle_agentlet(&ctx, args)
+        }
+        Commands::Race(args) => {
+            ctx.ensure_local("race")?;
+            groups::handle_race(&ctx, args)
+        }
         Commands::Lease(args) => groups::handle_lease(&ctx, args),
-        Commands::Policy(args) => groups::handle_policy(&ctx, args),
-        Commands::Grant(args) => groups::handle_grant(&ctx, args),
-        Commands::Spark(args) => groups::handle_spark(&ctx, args),
-        Commands::Session(args) => groups::handle_session(&ctx, args),
-        Commands::Inference(args) => groups::handle_inference(&ctx, args),
-        Commands::Host(args) => groups::handle_host(&ctx, args),
-        Commands::Store(args) => groups::handle_store(&ctx, args),
+        Commands::Policy(args) => {
+            ctx.ensure_local("policy")?;
+            groups::handle_policy(&ctx, args)
+        }
+        Commands::Grant(args) => {
+            ctx.ensure_local("grant")?;
+            groups::handle_grant(&ctx, args)
+        }
+        Commands::Spark(args) => {
+            ctx.ensure_local("spark")?;
+            groups::handle_spark(&ctx, args)
+        }
+        Commands::Session(args) => {
+            ctx.ensure_local("session")?;
+            groups::handle_session(&ctx, args)
+        }
+        Commands::Inference(args) => {
+            ctx.ensure_local("inference")?;
+            groups::handle_inference(&ctx, args)
+        }
+        Commands::Host(args) => {
+            ctx.ensure_local("host")?;
+            groups::handle_host(&ctx, args)
+        }
+        Commands::Store(args) => {
+            ctx.ensure_local("store")?;
+            groups::handle_store(&ctx, args)
+        }
 
         Commands::Legacy(cmd) => legacy::handle(&ctx, cmd),
     }
