@@ -6,6 +6,7 @@ pub mod appcontainer;
 pub mod authorization;
 pub mod autonomy;
 pub mod board;
+pub mod cli_config;
 pub mod codex;
 pub mod context;
 pub mod coordination;
