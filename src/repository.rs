@@ -105,6 +105,23 @@ pub fn remote_identity(raw: &str) -> Result<String> {
         .to_string())
 }
 
+/// Discover the canonical Git checkout root containing `start`, or `None` when `start`
+/// is not inside a Git working tree.
+pub fn discover_checkout_root(start: &Path) -> Result<Option<PathBuf>> {
+    let output = git_output(start, &["rev-parse", "--show-toplevel"])?;
+    if output.exit_code != Some(0) {
+        return Ok(None);
+    }
+    let raw = String::from_utf8(output.stdout.bytes)
+        .context("Git checkout root must be valid UTF-8")?
+        .trim()
+        .to_owned();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(canonical(Path::new(&raw))?))
+}
+
 impl Repository {
     pub fn inspect(checkout: &Path) -> Result<Self> {
         let checkout = canonical(checkout)?;

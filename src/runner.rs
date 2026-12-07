@@ -866,11 +866,155 @@ impl Store {
 pub const STATE_DIR: &str = ".clatterforge";
 /// Earlier default; still used when it exists and the new one does not.
 pub const LEGACY_STATE_DIR: &str = ".conductor";
+const STATE_SQLITE_FILE: &str = "state.sqlite";
 
-/// `--state` default, relative to the working directory: `.clatterforge`, unless only a
-/// legacy `.conductor` exists, which then keeps being used in place (never moved or copied).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateSource {
+    Flag,
+    EnvClatterforge,
+    EnvLegacyConductor,
+    PortableBesideExe,
+    ExistingCwd,
+    UserDataDir,
+    FallbackCwd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StateResolution {
+    pub path: PathBuf,
+    pub source: StateSource,
+}
+
+/// Per-user state directory aligned with the desktop app (ADR 0018 / ADR 0019).
+#[cfg(windows)]
+pub fn user_state_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|local| PathBuf::from(local).join("Clatterforge").join("state"))
+}
+
+/// Per-user state directory aligned with the desktop app (ADR 0018 / ADR 0019).
+#[cfg(target_os = "macos")]
+pub fn user_state_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join("Library/Application Support/Clatterforge/state"))
+}
+
+/// Per-user state directory aligned with the desktop app (ADR 0018 / ADR 0019).
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn user_state_dir() -> Option<PathBuf> {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/share"))
+        })?;
+    Some(data.join("clatterforge/state"))
+}
+
+#[cfg(not(any(windows, unix)))]
+pub fn user_state_dir() -> Option<PathBuf> {
+    None
+}
+
+/// Pure state-directory resolution implementing ADR 0019 precedence:
+/// `--state` > `CLATTERFORGE_STATE` > `CONDUCTOR_STATE` > portable state beside the
+/// executable > already-initialized `./.clatterforge` or `./.conductor` (containing
+/// `state.sqlite`) in `cwd` > per-user platform data dir > `default_state_in(cwd)`.
+pub fn resolve_state_with(
+    explicit_flag: Option<&Path>,
+    env_clatterforge: Option<&std::ffi::OsStr>,
+    env_conductor: Option<&std::ffi::OsStr>,
+    exe_dir: Option<&Path>,
+    cwd: &Path,
+    user_dir: Option<&Path>,
+) -> StateResolution {
+    if let Some(flag) = explicit_flag.filter(|p| !p.as_os_str().is_empty()) {
+        return StateResolution {
+            path: flag.to_path_buf(),
+            source: StateSource::Flag,
+        };
+    }
+    if let Some(val) = env_clatterforge.filter(|v| !v.is_empty()) {
+        return StateResolution {
+            path: PathBuf::from(val),
+            source: StateSource::EnvClatterforge,
+        };
+    }
+    if let Some(val) = env_conductor.filter(|v| !v.is_empty()) {
+        return StateResolution {
+            path: PathBuf::from(val),
+            source: StateSource::EnvLegacyConductor,
+        };
+    }
+    if let Some(dir) = exe_dir {
+        let current = dir.join(STATE_DIR);
+        if current.is_dir() {
+            return StateResolution {
+                path: current,
+                source: StateSource::PortableBesideExe,
+            };
+        }
+        let legacy = dir.join(LEGACY_STATE_DIR);
+        if legacy.is_dir() {
+            return StateResolution {
+                path: legacy,
+                source: StateSource::PortableBesideExe,
+            };
+        }
+    }
+    let cwd_current = cwd.join(STATE_DIR);
+    if cwd_current.join(STATE_SQLITE_FILE).is_file() {
+        return StateResolution {
+            path: cwd_current,
+            source: StateSource::ExistingCwd,
+        };
+    }
+    let cwd_legacy = cwd.join(LEGACY_STATE_DIR);
+    if cwd_legacy.join(STATE_SQLITE_FILE).is_file() {
+        return StateResolution {
+            path: cwd_legacy,
+            source: StateSource::ExistingCwd,
+        };
+    }
+    if let Some(user) = user_dir {
+        return StateResolution {
+            path: user.to_path_buf(),
+            source: StateSource::UserDataDir,
+        };
+    }
+    StateResolution {
+        path: default_state_in(cwd),
+        source: StateSource::FallbackCwd,
+    }
+}
+
+/// Resolve the active state directory for the current process using ADR 0019 precedence.
+pub fn resolve_state(explicit_flag: Option<&Path>) -> StateResolution {
+    let env_clatterforge = std::env::var_os("CLATTERFORGE_STATE");
+    let env_conductor = std::env::var_os("CONDUCTOR_STATE");
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let user_dir = user_state_dir();
+    resolve_state_with(
+        explicit_flag,
+        env_clatterforge.as_deref(),
+        env_conductor.as_deref(),
+        exe_dir.as_deref(),
+        &cwd,
+        user_dir.as_deref(),
+    )
+}
+
+/// Default `--state` path resolved via ADR 0019 precedence.
 pub fn default_state() -> PathBuf {
-    default_state_in(Path::new(""))
+    resolve_state(None).path
 }
 
 pub fn default_state_in(base: &Path) -> PathBuf {
@@ -903,5 +1047,100 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         fs::write(other.path().join(LEGACY_STATE_DIR), "x").unwrap();
         assert_eq!(default_state_in(other.path()), other.path().join(STATE_DIR));
+    }
+
+    #[test]
+    fn resolve_state_with_follows_adr_0019_precedence() {
+        use std::ffi::OsStr;
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe_dir = dir.path().join("bin");
+        let cwd = dir.path().join("repo");
+        let user_dir = dir.path().join("user-state");
+        let flag_dir = dir.path().join("flag-state");
+        let env_dir = dir.path().join("env-state");
+        let legacy_env_dir = dir.path().join("legacy-env-state");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+
+        // Fallback when user_dir is unavailable.
+        let fallback = resolve_state_with(None, None, None, Some(&exe_dir), &cwd, None);
+        assert_eq!(fallback.source, StateSource::FallbackCwd);
+        assert_eq!(fallback.path, cwd.join(STATE_DIR));
+
+        // Empty env vars are ignored; empty .clatterforge dir without state.sqlite in CWD does not override user_dir.
+        fs::create_dir_all(cwd.join(STATE_DIR)).unwrap();
+        let user = resolve_state_with(
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("")),
+            Some(&exe_dir),
+            &cwd,
+            Some(&user_dir),
+        );
+        assert_eq!(user.source, StateSource::UserDataDir);
+        assert_eq!(user.path, user_dir);
+
+        // Existing legacy .conductor/state.sqlite in CWD beats user_dir.
+        fs::create_dir_all(cwd.join(LEGACY_STATE_DIR)).unwrap();
+        fs::write(cwd.join(LEGACY_STATE_DIR).join(STATE_SQLITE_FILE), b"").unwrap();
+        let cwd_legacy =
+            resolve_state_with(None, None, None, Some(&exe_dir), &cwd, Some(&user_dir));
+        assert_eq!(cwd_legacy.source, StateSource::ExistingCwd);
+        assert_eq!(cwd_legacy.path, cwd.join(LEGACY_STATE_DIR));
+
+        // Existing .clatterforge/state.sqlite in CWD beats legacy .conductor in CWD.
+        fs::write(cwd.join(STATE_DIR).join(STATE_SQLITE_FILE), b"").unwrap();
+        let cwd_curr = resolve_state_with(None, None, None, Some(&exe_dir), &cwd, Some(&user_dir));
+        assert_eq!(cwd_curr.source, StateSource::ExistingCwd);
+        assert_eq!(cwd_curr.path, cwd.join(STATE_DIR));
+
+        // Portable state beside executable beats CWD; legacy .conductor preserved if .clatterforge absent.
+        fs::create_dir_all(exe_dir.join(LEGACY_STATE_DIR)).unwrap();
+        let port_legacy =
+            resolve_state_with(None, None, None, Some(&exe_dir), &cwd, Some(&user_dir));
+        assert_eq!(port_legacy.source, StateSource::PortableBesideExe);
+        assert_eq!(port_legacy.path, exe_dir.join(LEGACY_STATE_DIR));
+
+        fs::create_dir_all(exe_dir.join(STATE_DIR)).unwrap();
+        let port_curr = resolve_state_with(None, None, None, Some(&exe_dir), &cwd, Some(&user_dir));
+        assert_eq!(port_curr.source, StateSource::PortableBesideExe);
+        assert_eq!(port_curr.path, exe_dir.join(STATE_DIR));
+
+        // CONDUCTOR_STATE beats portable beside exe.
+        let env_leg = resolve_state_with(
+            None,
+            None,
+            Some(legacy_env_dir.as_os_str()),
+            Some(&exe_dir),
+            &cwd,
+            Some(&user_dir),
+        );
+        assert_eq!(env_leg.source, StateSource::EnvLegacyConductor);
+        assert_eq!(env_leg.path, legacy_env_dir);
+
+        // CLATTERFORGE_STATE beats CONDUCTOR_STATE.
+        let env_curr = resolve_state_with(
+            None,
+            Some(env_dir.as_os_str()),
+            Some(legacy_env_dir.as_os_str()),
+            Some(&exe_dir),
+            &cwd,
+            Some(&user_dir),
+        );
+        assert_eq!(env_curr.source, StateSource::EnvClatterforge);
+        assert_eq!(env_curr.path, env_dir);
+
+        // Explicit --state flag beats everything.
+        let flag = resolve_state_with(
+            Some(&flag_dir),
+            Some(env_dir.as_os_str()),
+            Some(legacy_env_dir.as_os_str()),
+            Some(&exe_dir),
+            &cwd,
+            Some(&user_dir),
+        );
+        assert_eq!(flag.source, StateSource::Flag);
+        assert_eq!(flag.path, flag_dir);
     }
 }

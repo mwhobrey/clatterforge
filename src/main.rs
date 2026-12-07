@@ -5,7 +5,7 @@ use clatterforge::{
     context::prepare,
     execution::{CodexEngine, ExecutionEngine},
     process::ExecutionPolicy,
-    runner::default_state,
+    runner::resolve_state,
     store::{CodexRequest, FakeOutcome, Status, Store, Task},
 };
 use serde::Serialize;
@@ -17,8 +17,9 @@ use std::path::PathBuf;
     about = "Clatterforge (CF // SYSTEMS) — Control the chaos: deterministic agent orchestration, multi-tier CLI routing, and verified execution"
 )]
 struct Cli {
-    #[arg(long, global = true, default_value_os_t = default_state())]
-    state: PathBuf,
+    /// State directory override (defaults to CLATTERFORGE_STATE, portable/existing state, or the per-user state folder).
+    #[arg(long = "state", global = true)]
+    raw_state: Option<PathBuf>,
     /// Structured JSON log level (error, warn, info, debug, trace).
     /// Overrides CLATTERFORGE_LOG / CONDUCTOR_LOG / RUST_LOG.
     #[arg(long, global = true)]
@@ -28,6 +29,13 @@ struct Cli {
     #[arg(long, global = true)]
     log_file: Option<PathBuf>,
     #[command(subcommand)]
+    command: Commands,
+}
+
+struct ResolvedCli {
+    state: PathBuf,
+    log_level: Option<String>,
+    log_file: Option<PathBuf>,
     command: Commands,
 }
 
@@ -138,8 +146,8 @@ enum Commands {
         refresh_scope: bool,
         #[arg(long)]
         refresh_verifier: bool,
-        #[arg(long, default_value = "cli-operator")]
-        by: String,
+        #[arg(long)]
+        by: Option<String>,
     },
     WorkflowShow {
         task: String,
@@ -360,8 +368,8 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         probe_only: bool,
         /// Operator recording this configuration
-        #[arg(long, default_value = "local-operator")]
-        by: String,
+        #[arg(long)]
+        by: Option<String>,
         /// Output result as JSON
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -1362,7 +1370,7 @@ fn is_server_command(command: &Commands) -> bool {
     )
 }
 
-fn configure_logging(cli: &Cli) -> Result<()> {
+fn configure_logging(cli: &ResolvedCli) -> Result<()> {
     let default_level = if is_server_command(&cli.command) {
         clatterforge::logging::LogLevel::Info
     } else {
@@ -1398,7 +1406,13 @@ fn run() -> Result<()> {
             &raw_args[pos + 1..],
         )?);
     }
-    let cli = Cli::parse();
+    let raw_cli = Cli::parse();
+    let cli = ResolvedCli {
+        state: resolve_state(raw_cli.raw_state.as_deref()).path,
+        log_level: raw_cli.log_level,
+        log_file: raw_cli.log_file,
+        command: raw_cli.command,
+    };
     configure_logging(&cli)?;
     match &cli.command {
         Commands::LocalAgentWorker { args } => {
@@ -1690,7 +1704,7 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn board_command(cli: &Cli) -> Result<bool> {
+fn board_command(cli: &ResolvedCli) -> Result<bool> {
     use clatterforge::{board, service::TaskService};
     match &cli.command {
         Commands::Board { json } => {
@@ -1729,7 +1743,7 @@ fn board_command(cli: &Cli) -> Result<bool> {
 /// matching `board-show` rather than each engine's own raw-task shape from before this
 /// refactor. Nothing outside this session's own testing has consumed the old shape yet,
 /// so standardizing now is a deliberate simplification, not a compatibility break.
-fn board_write_command(cli: &Cli) -> Result<bool> {
+fn board_write_command(cli: &ResolvedCli) -> Result<bool> {
     use clatterforge::{board, service::TaskService};
     let mut service = match &cli.command {
         Commands::BoardApprove { .. }
@@ -1829,7 +1843,7 @@ fn board_write_command(cli: &Cli) -> Result<bool> {
 /// repository-leasing CLI surface. Separate from `board_write_command` because none of
 /// these return a `board::Detail` for a single task the way every other board-* write
 /// command does.
-fn board_coordination_command(cli: &Cli) -> Result<bool> {
+fn board_coordination_command(cli: &ResolvedCli) -> Result<bool> {
     use clatterforge::service::TaskService;
     match &cli.command {
         Commands::BoardDepend { task, on } => {
@@ -1929,7 +1943,7 @@ fn render_policy(policy: &clatterforge::autonomy::Policy) -> String {
     out
 }
 
-fn agent_command(cli: &Cli) -> Result<bool> {
+fn agent_command(cli: &ResolvedCli) -> Result<bool> {
     use clatterforge::{
         agents::{
             AgentBackend, AgentSpec, Agents, AgyAgentPolicy, CursorAgentPolicy, GrokAgentPolicy,
@@ -2171,7 +2185,7 @@ fn render_agent_preset(preset: &clatterforge::agent_preset::AgentPreset) -> Stri
     out
 }
 
-fn agent_preset_command(cli: &Cli) -> Result<bool> {
+fn agent_preset_command(cli: &ResolvedCli) -> Result<bool> {
     use clatterforge::{
         agent_preset::AgentPresets,
         agents::{AgentBackend, AgyAgentPolicy, CursorAgentPolicy, GrokAgentPolicy},
@@ -2356,7 +2370,7 @@ fn agent_preset_command(cli: &Cli) -> Result<bool> {
     Ok(true)
 }
 
-fn policy_command(cli: &Cli) -> Result<bool> {
+fn policy_command(cli: &ResolvedCli) -> Result<bool> {
     use clatterforge::{
         autonomy::{Policies, run as hold_my_beer_run},
         inference::config::read_json,
@@ -2512,7 +2526,7 @@ fn render_grant(grant: &clatterforge::authorization::Grant) -> String {
     out
 }
 
-fn grant_command(cli: &Cli) -> Result<bool> {
+fn grant_command(cli: &ResolvedCli) -> Result<bool> {
     use clatterforge::{authorization::Grants, repository::Repository};
     match &cli.command {
         Commands::GrantCreate {
@@ -2686,7 +2700,7 @@ fn emit_credential(token: &str, token_file: &Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn enrollment_command(cli: &Cli) -> Result<bool> {
+fn enrollment_command(cli: &ResolvedCli) -> Result<bool> {
     use clatterforge::{
         authorization::Grants,
         enrollment::{self, Enrollments},
@@ -2809,7 +2823,7 @@ fn render_stop_state(state: &clatterforge::stop::StopState) -> String {
     }
 }
 
-fn stop_command(cli: &Cli) -> Result<bool> {
+fn stop_command(cli: &ResolvedCli) -> Result<bool> {
     use clatterforge::service::TaskService;
     match &cli.command {
         Commands::GlobalStop { by, reason, json } => {
@@ -2851,7 +2865,7 @@ fn stop_command(cli: &Cli) -> Result<bool> {
     Ok(true)
 }
 
-fn orchestration_command(cli: &Cli) -> Result<bool> {
+fn orchestration_command(cli: &ResolvedCli) -> Result<bool> {
     use clatterforge::{
         inference::config::{Config, read_json},
         orchestration::{Orchestrator, Status},
@@ -2944,7 +2958,7 @@ fn orchestration_command(cli: &Cli) -> Result<bool> {
     Ok(true)
 }
 
-fn inference_command(cli: &Cli) -> Result<bool> {
+fn inference_command(cli: &ResolvedCli) -> Result<bool> {
     use clatterforge::inference::{
         config::{Config, Registry, read_json},
         jobs,
@@ -3050,7 +3064,7 @@ fn inference_command(cli: &Cli) -> Result<bool> {
     Ok(true)
 }
 
-fn workflow_command(cli: &Cli) -> Result<bool> {
+fn workflow_command(cli: &ResolvedCli) -> Result<bool> {
     use clatterforge::{inference::config::Config, workflow::Workflows};
     match &cli.command {
         Commands::IntegrationPrepare { task, by, worktree } => print(
@@ -3214,6 +3228,11 @@ fn workflow_command(cli: &Cli) -> Result<bool> {
             refresh_verifier,
             by,
         } => {
+            let cli_cfg = clatterforge::cli_config::CliConfig::load(
+                &clatterforge::cli_config::resolve_config_path(&cli.state),
+            )?;
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let actor = clatterforge::cli_config::resolve_actor(by.as_deref(), &cli_cfg, &cwd)?;
             let mut cb = |_: &str, _: &str, _: u8, _: usize, _: usize| {};
             let profile = clatterforge::onboard::reonboard_profile_with_options(
                 &cli.state,
@@ -3221,7 +3240,7 @@ fn workflow_command(cli: &Cli) -> Result<bool> {
                 *low_spec,
                 *refresh_scope,
                 *refresh_verifier,
-                by,
+                &actor.name,
                 &clatterforge::onboard::DiscoveryEnv::from_process(),
                 &mut cb,
             )?;
@@ -3546,6 +3565,15 @@ fn workflow_command(cli: &Cli) -> Result<bool> {
                 vec!["README.md".to_string()]
             };
 
+            let cli_cfg = clatterforge::cli_config::CliConfig::load(
+                &clatterforge::cli_config::resolve_config_path(&cli.state),
+            )?;
+            let actor = clatterforge::cli_config::resolve_actor(
+                by.as_deref(),
+                &cli_cfg,
+                &report.repository,
+            )?;
+
             let req = OnboardRequest {
                 profile_name: profile_name.clone(),
                 repository_path: report.repository.clone(),
@@ -3563,7 +3591,7 @@ fn workflow_command(cli: &Cli) -> Result<bool> {
                 workers: workers.clone(),
                 allow_test_edits: *allow_test_edits,
                 low_spec: *low_spec,
-                by: by.clone(),
+                by: actor.name,
             };
 
             let profile = execute_onboard(&cli.state, req)?;
