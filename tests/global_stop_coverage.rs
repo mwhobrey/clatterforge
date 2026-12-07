@@ -109,6 +109,7 @@ fn legacy_fake_run_is_blocked_by_global_stop() {
     let approved = cli(
         &state,
         &[
+            "store",
             "approve",
             task_id,
             "--revision",
@@ -140,7 +141,13 @@ fn legacy_fake_run_is_blocked_by_global_stop() {
 
     let blocked = cli(
         &state,
-        &["run", task_id, "--revision", &run_revision.to_string()],
+        &[
+            "store",
+            "run",
+            task_id,
+            "--revision",
+            &run_revision.to_string(),
+        ],
     );
     assert!(
         !blocked.status.success(),

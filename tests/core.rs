@@ -619,6 +619,28 @@ fn cli_help_exposes_the_workflow() {
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
     for name in [
+        "init",
+        "new",
+        "status",
+        "show",
+        "approve",
+        "run",
+        "review",
+        "reconcile",
+        "cancel",
+        "apply",
+        "deliver",
+    ] {
+        assert!(help.contains(name), "missing {name} in --help");
+    }
+
+    let store_output = Command::new(env!("CARGO_BIN_EXE_clatterforge"))
+        .args(["store", "--help"])
+        .output()
+        .unwrap();
+    assert!(store_output.status.success());
+    let store_help = String::from_utf8(store_output.stdout).unwrap();
+    for name in [
         "register",
         "context",
         "create",
@@ -628,7 +650,7 @@ fn cli_help_exposes_the_workflow() {
         "reconcile",
         "cancel",
     ] {
-        assert!(help.contains(name));
+        assert!(store_help.contains(name), "missing {name} in store --help");
     }
 }
 
@@ -712,11 +734,12 @@ fn cli_register_to_review_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let repo = fixture(&dir.path().join("repository with spaces"));
     let state = dir.path().join("state with spaces");
-    let registration = cli(&state, &["register", repo.to_str().unwrap()]);
+    let registration = cli(&state, &["store", "register", repo.to_str().unwrap()]);
     let repository_id = registration["id"].as_str().unwrap();
     let created = cli(
         &state,
         &[
+            "store",
             "create",
             repository_id,
             "Create result",
@@ -731,6 +754,7 @@ fn cli_register_to_review_round_trip() {
     let approved = cli(
         &state,
         &[
+            "store",
             "approve",
             id,
             "--revision",
@@ -742,10 +766,10 @@ fn cli_register_to_review_round_trip() {
         ],
     );
     assert_eq!(approved["task"]["status"], "approved");
-    let run = cli(&state, &["run", id, "--revision", "2"]);
+    let run = cli(&state, &["store", "run", id, "--revision", "2"]);
     assert_eq!(run["task"]["status"], "awaiting_review");
     assert_eq!(run["process_sandbox"], false);
-    let summary = cli(&state, &["show", id, "--summary"]);
+    let summary = cli(&state, &["store", "show", id, "--summary"]);
     assert_eq!(summary["status"], "awaiting_review");
     assert!(summary["executions"][0]["duration_ms"].is_u64());
     assert!(summary["executions"][0]["tokens"]["input"]["total"].is_null());
@@ -753,6 +777,7 @@ fn cli_register_to_review_round_trip() {
     let reviewed = cli(
         &state,
         &[
+            "store",
             "review",
             id,
             "--revision",
@@ -766,10 +791,16 @@ fn cli_register_to_review_round_trip() {
     );
     assert_eq!(reviewed["task"]["status"], "accepted");
     assert_eq!(
-        cli(&state, &["events", id]).as_array().unwrap().len() as u64,
+        cli(&state, &["store", "events", id])
+            .as_array()
+            .unwrap()
+            .len() as u64,
         reviewed["task"]["revision"].as_u64().unwrap()
     );
-    assert_eq!(cli(&state, &["show", id])["task"]["status"], "accepted");
+    assert_eq!(
+        cli(&state, &["store", "show", id])["task"]["status"],
+        "accepted"
+    );
 }
 
 #[test]
@@ -809,6 +840,7 @@ fn cli_failed_attempt_has_nonzero_exit_and_persisted_failure() {
         .arg("--state")
         .arg(dir.path().join("state"))
         .args([
+            "store",
             "run",
             &task.id,
             "--revision",
@@ -820,7 +852,7 @@ fn cli_failed_attempt_has_nonzero_exit_and_persisted_failure() {
     let recorded: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(recorded["task"]["status"], "failed");
     assert_eq!(store.task(&task.id).unwrap().status, Status::Failed);
-    let summary = cli(&store.root, &["show", &task.id, "--summary"]);
+    let summary = cli(&store.root, &["store", "show", &task.id, "--summary"]);
     assert_eq!(summary["status"], "failed");
     assert!(summary["executions"][0]["duration_ms"].is_u64());
     assert!(summary["executions"][0]["tokens"]["input"]["total"].is_null());
@@ -1578,7 +1610,7 @@ fn codex_adapter_routes_pinned_commands_and_context_to_owned_children() {
     assert_eq!(provider.command, policy.command(&attempt.workspace).argv());
     assert_eq!(provider.exit_code, Some(0));
     assert!(provider.protocol.as_ref().unwrap().completed());
-    let summary = cli(&store.root, &["show", &run.id, "--summary"]);
+    let summary = cli(&store.root, &["store", "show", &run.id, "--summary"]);
     assert_eq!(summary["executions"][0]["tokens"]["output"]["total"], 8);
     assert!(summary["executions"][0]["tokens"]["input"]["total"].is_null());
     assert!(summary["executions"][0]["estimated_api_cost"].is_null());
@@ -1827,11 +1859,12 @@ fn codex_cli_preparation_requires_approval_and_scrubs_ambient_key_variables() {
     let state = dir.path().join("state");
     let home = dir.path().join("empty-codex-home");
     fs::create_dir(&home).unwrap();
-    let registered = cli(&state, &["register", repo.to_str().unwrap()]);
+    let registered = cli(&state, &["store", "register", repo.to_str().unwrap()]);
     let stub = codex_stub();
     let created = cli(
         &state,
         &[
+            "store",
             "create-codex",
             registered["id"].as_str().unwrap(),
             "Create add function",
@@ -1863,6 +1896,7 @@ fn codex_cli_preparation_requires_approval_and_scrubs_ambient_key_variables() {
     let approved = cli(
         &state,
         &[
+            "store",
             "approve",
             id,
             "--revision",
@@ -1877,6 +1911,7 @@ fn codex_cli_preparation_requires_approval_and_scrubs_ambient_key_variables() {
         .arg("--state")
         .arg(&state)
         .args([
+            "store",
             "run",
             id,
             "--revision",
