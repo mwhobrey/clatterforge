@@ -1,6 +1,7 @@
 # Runbook
 
 - [Architecture](../ARCHITECTURE.md)
+- [CLI 0.2.0 specification (ADR 0019)](../adr/0019-cli-0-2-specification.md)
 - [Components and persisted state](components.md)
 - [Development and fixtures](development.md)
 - [Local-model workflows](workflows.md)
