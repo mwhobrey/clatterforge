@@ -29,19 +29,23 @@ What it does **not** do matters as much: a worktree isolates Git changes, not pr
 4. **Review.** You get the candidate diff, logs and the verifier's result. Review comments feed the next repair round.
 5. **Integration.** Apply the accepted candidate as unstaged changes, or deliver it as a branch and pull request; see [integration](docs/runbook/integration.md).
 
-The desktop app, an authenticated HTTP API and an MCP server all drive the same task lifecycle. Edge clients ("Sparks") on other machines connect to one main forge, which alone holds state and policy.
+The desktop app, CLI (`clatterforge`, `clforge`, `clatter`), authenticated HTTP API and MCP server all drive the same task lifecycle. Edge clients ("Sparks") on other machines connect to one main forge, which alone holds state and policy.
 
 ## Install
 
-Download the installer for your platform from the [latest release](../../releases/latest):
+Download the desktop installer or standalone CLI archive for your platform from the [latest release](../../releases/latest):
 
 | Platform | File | Notes |
 |---|---|---|
-| Windows x64 | `Clatterforge_<version>_x64-setup.exe` | Per-user install. Not yet code-signed, so SmartScreen warns on first run. |
-| macOS, Apple silicon | `Clatterforge_<version>_aarch64.dmg` | Signed and notarized. |
-| macOS, Intel | `Clatterforge_<version>_x64.dmg` | Signed and notarized. |
-| Linux x86_64 | `Clatterforge_<version>_amd64.AppImage` | Single file, updates itself. |
-| Debian / Ubuntu | `Clatterforge_<version>_amd64.deb` | No update channel yet (no apt repository): install each new release yourself. |
+| Windows x64 (desktop) | `Clatterforge_<version>_x64-setup.exe` | Per-user install. Not yet code-signed, so SmartScreen warns on first run. |
+| macOS, Apple silicon (desktop) | `Clatterforge_<version>_aarch64.dmg` | Signed and notarized. |
+| macOS, Intel (desktop) | `Clatterforge_<version>_x64.dmg` | Signed and notarized. |
+| Linux x86_64 (desktop) | `Clatterforge_<version>_amd64.AppImage` | Single file, updates itself. |
+| Debian / Ubuntu (desktop) | `Clatterforge_<version>_amd64.deb` | No update channel yet (no apt repository): install each new release yourself. |
+| Windows x64 (standalone CLI) | `clatterforge-cli-<version>-x86_64-pc-windows-msvc.zip` | `clatterforge.exe`, `clforge.exe`, `clatter.exe` + per-user `install-cli.ps1`. |
+| Linux / macOS (standalone CLI) | `clatterforge-cli-<version>-<triple>.tar.gz` | `clatterforge`, `clforge`, `clatter` + `install-cli.sh`. |
+
+See the [CLI runbook](docs/runbook/cli.md) for daily-driver commands, opt-in shell completions, and hybrid local/HTTP mode.
 
 The Windows, macOS and AppImage builds update themselves; every update is signed and verified before it installs. Only the macOS builds are code-signed. Your state lives outside the install folder, so updates and uninstalls leave it alone.
 
@@ -74,6 +78,7 @@ The Windows interface-loading defect in v0.1.0 was **fixed in v0.1.1** and check
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md) and the [workflows runbook](docs/runbook/workflows.md)
+- [CLI runbook](docs/runbook/cli.md): `clatterforge`, `clforge`, `clatter`, completions and hybrid transport
 - [First-agent guide](docs/FIRST_AGENT.md), for coding agents working on this repository
 - [Runbook](docs/runbook/00_INDEX.md): workflows, review, integration and host operations
 - [Remote access](docs/REMOTE_ACCESS.md) and [local inference](docs/INFERENCE.md)
@@ -90,4 +95,4 @@ The cross-scope deferral and the test-contract-first flow draw on Andy Funke's R
 
 Clatterforge is licensed under [Apache-2.0](LICENSE), with attribution in [NOTICE](NOTICE). Dependencies keep their own terms; [third-party notices](THIRD_PARTY_NOTICES.md) collect them. Model weights and external CLI tools are installed and licensed separately.
 
-<sub>Formerly Dev Conductor. The binary is `clatterforge` (setup scripts also install `dev-conductor` as an alias), and an existing `.conductor` state directory keeps working.</sub>
+<sub>Formerly Dev Conductor. The canonical binary is `clatterforge` alongside `clforge` and `clatter`, and an existing `.conductor` state directory keeps working.</sub>
