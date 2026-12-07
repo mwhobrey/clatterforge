@@ -115,6 +115,14 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           VERSION: ${{ needs.check.outputs.version }}
         run: scripts/release/build-installer.ps1 -OutDir dist/release -Notes "Clatterforge $env:VERSION"
+      - name: Package and smoke-test Windows standalone CLI
+        if: matrix.name == 'windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          scripts/release/build-cli.ps1 -TargetRoot target\installer -OutDir dist/release -Version $env:VERSION -SkipBuild
+          python scripts/release/smoke-cli.py target/installer/release
       - name: Apple notarization key
         if: startsWith(matrix.name, 'macos')
         shell: bash
@@ -151,6 +159,14 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           VERSION: ${{ needs.check.outputs.version }}
         run: sh scripts/release/build-installer.sh --out-dir dist/release --notes "Clatterforge $VERSION"
+      - name: Package and smoke-test Unix standalone CLI
+        if: matrix.name == 'linux' || startsWith(matrix.name, 'macos')
+        shell: bash
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          sh scripts/release/build-cli.sh --target-root target/installer --out-dir dist/release --version "$VERSION" --skip-build
+          python3 scripts/release/smoke-cli.py target/installer/release
       # Installing is not evidence the app works: install what was just built and smoke-test it
       # (backend, frontend, one UI interaction) before anything is uploaded. See docs/RELEASE.md.
       - name: Smoke-test the installed Windows app
