@@ -1,10 +1,13 @@
-//! Daily-driver top-level CLI commands (initial modularization in #93; expanded in #95/#96).
+//! Daily-driver top-level CLI commands with TTY-aware, digest-bound confirmations (ADR 0019).
 
 use crate::cli::helpers::{self, CliContext, parse_review_comment};
+use crate::cli::transport::{CreateWorkflowRequest, ExitCode, ExitError, ForgeClient};
+use crate::repository::{canonical, discover_checkout_root};
 use crate::store::ReviewComment;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
-use std::path::PathBuf;
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug)]
 pub struct InitArgs {
@@ -255,11 +258,68 @@ pub struct ResumeArgs {
     pub reason: String,
 }
 
+fn is_interactive_tty(ctx: &CliContext) -> bool {
+    !ctx.json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+fn confirm_tty_with(input: &mut dyn BufRead, output: &mut dyn Write, prompt: &str) -> Result<()> {
+    write!(output, "{prompt} [y/N]: ")?;
+    output.flush()?;
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    let answer = line.trim().to_ascii_lowercase();
+    if matches!(answer.as_str(), "y" | "yes") {
+        Ok(())
+    } else {
+        Err(ExitError::new(ExitCode::Cancelled, "declined by operator").into())
+    }
+}
+
+fn confirm_tty(prompt: &str) -> Result<()> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut locked_in = stdin.lock();
+    let mut locked_out = stdout.lock();
+    confirm_tty_with(&mut locked_in, &mut locked_out, prompt)
+}
+
+pub fn short_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+fn resolve_explicit_rev_and_digest<'a>(
+    revision: Option<u64>,
+    digest: Option<&'a str>,
+    interactive: bool,
+    op_name: &str,
+) -> Result<Option<(u64, &'a str)>> {
+    match (revision, digest) {
+        (Some(rev), Some(dig)) => Ok(Some((rev, dig))),
+        (Some(_), None) | (None, Some(_)) => Err(ExitError::new(
+            ExitCode::Usage,
+            format!("{op_name} requires both --revision and --digest when either is specified"),
+        )
+        .into()),
+        (None, None) => {
+            if !interactive {
+                return Err(ExitError::new(
+                    ExitCode::Usage,
+                    format!(
+                        "non-interactive `{op_name}` requires explicit --revision and --digest"
+                    ),
+                )
+                .into());
+            }
+            Ok(None)
+        }
+    }
+}
+
 pub fn handle_init(ctx: &CliContext, args: &InitArgs) -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let repo = match &args.repo {
         Some(p) => p.clone(),
-        None => crate::repository::discover_checkout_root(&cwd)?.unwrap_or(cwd),
+        None => discover_checkout_root(&cwd)?.unwrap_or(cwd),
     };
     helpers::run_onboard(
         ctx,
@@ -302,7 +362,7 @@ pub fn handle_new(ctx: &CliContext, args: &NewArgs) -> Result<()> {
             }
         }
     };
-    let detail = client.create_workflow(&crate::cli::transport::CreateWorkflowRequest {
+    let detail = client.create_workflow(&CreateWorkflowRequest {
         profile,
         objective: args.objective.clone(),
         acceptance: args.acceptance.clone(),
@@ -313,11 +373,39 @@ pub fn handle_new(ctx: &CliContext, args: &NewArgs) -> Result<()> {
         verification_timeout_ms: args.verification_timeout_ms,
         require_clean_checkout: args.require_clean,
     })?;
-    ctx.printer.print_detail(&detail)
+    if ctx.json {
+        return ctx.printer.print_detail(&detail);
+    }
+    ctx.printer.print_detail(&detail)?;
+    println!(
+        "\nNext: {} approve {}",
+        ctx.invoked_name,
+        short_id(&detail.id)
+    );
+    Ok(())
 }
 
-pub fn handle_status(ctx: &CliContext, _args: &StatusArgs) -> Result<()> {
-    helpers::run_board(ctx)
+pub fn handle_status(ctx: &CliContext, args: &StatusArgs) -> Result<()> {
+    let client = ctx.client()?;
+    let mut rows = client.board()?;
+    if args.here {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let root = discover_checkout_root(&cwd)?.context(
+            "--here requires the current working directory to be inside a Git repository",
+        )?;
+        let mut filtered = Vec::new();
+        for row in rows {
+            if let Ok(detail) = client.detail(&row.id, None) {
+                let repo_path = Path::new(&detail.repository);
+                let repo_canon = canonical(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+                if repo_canon == root {
+                    filtered.push(row);
+                }
+            }
+        }
+        rows = filtered;
+    }
+    ctx.printer.print_board(&rows)
 }
 
 pub fn handle_show(ctx: &CliContext, args: &ShowArgs) -> Result<()> {
@@ -344,26 +432,71 @@ pub fn handle_logs(ctx: &CliContext, args: &LogsArgs) -> Result<()> {
 }
 
 pub fn handle_approve(ctx: &CliContext, args: &ApproveArgs) -> Result<()> {
-    let revision = args
-        .revision
-        .context("--revision is required (interactive confirmation arrives in #95)")?;
-    let digest = args
-        .digest
-        .as_deref()
-        .context("--digest is required (interactive confirmation arrives in #95)")?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let actor = ctx.resolve_actor(&cwd)?;
-    let detail = ctx
-        .client()?
-        .approve(&args.task, revision, digest, &actor)?;
+    let client = ctx.client()?;
+    let interactive = is_interactive_tty(ctx);
+
+    let (revision, digest) = match resolve_explicit_rev_and_digest(
+        args.revision,
+        args.digest.as_deref(),
+        interactive,
+        "approve",
+    )? {
+        Some((r, d)) => (r, d.to_string()),
+        None => {
+            let detail = client.detail(&args.task, None)?;
+            println!(
+                "Task:              {} ({})",
+                short_id(&detail.id),
+                detail.id
+            );
+            println!("Objective:         {}", detail.objective);
+            println!("Repository:        {}", detail.repository);
+            println!("Agent:             {}", detail.agent);
+            println!("Allowed scope:     {}", detail.allowed_scope.join(", "));
+            println!("Budget:            {}", detail.budget.join("; "));
+            println!("Revision:          {}", detail.revision);
+            println!("Assignment digest: {}", detail.assignment_digest);
+            confirm_tty(&format!(
+                "Approve assignment for {} at revision {}?",
+                short_id(&detail.id),
+                detail.revision
+            ))?;
+            (detail.revision, detail.assignment_digest)
+        }
+    };
+
+    let detail = client.approve(&args.task, revision, &digest, &actor)?;
     ctx.printer.print_detail(&detail)
 }
 
 pub fn handle_run(ctx: &CliContext, args: &RunArgs) -> Result<()> {
-    let revision = args
-        .revision
-        .context("--revision is required (interactive run arrives in #95)")?;
-    helpers::run_board_run(ctx, &args.task, revision)
+    let client = ctx.client()?;
+    let revision = match args.revision {
+        Some(rev) => rev,
+        None => {
+            if !is_interactive_tty(ctx) {
+                return Err(ExitError::new(
+                    ExitCode::Usage,
+                    "non-interactive `run` requires explicit --revision",
+                )
+                .into());
+            }
+            let detail = client.detail(&args.task, None)?;
+            detail.revision
+        }
+    };
+    let outcome = client.run(&args.task, revision)?;
+    ctx.printer.print_detail(&outcome.detail)?;
+    if !outcome.succeeded {
+        return Err(ExitError::new(
+            helpers::classify_run_exit_code(&outcome.detail),
+            "attempt failed; inspect the recorded task and preserved workspace",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 pub fn handle_review(ctx: &CliContext, args: &ReviewArgs) -> Result<()> {
@@ -372,21 +505,51 @@ pub fn handle_review(ctx: &CliContext, args: &ReviewArgs) -> Result<()> {
     } else if args.reject {
         false
     } else {
-        bail!("specify --accept or --reject")
+        return Err(ExitError::new(ExitCode::Usage, "specify --accept or --reject").into());
     };
-    let revision = args
-        .revision
-        .context("--revision is required (interactive review arrives in #95)")?;
-    let digest = args
-        .digest
-        .as_deref()
-        .context("--digest is required (interactive review arrives in #95)")?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let actor = ctx.resolve_actor(&cwd)?;
-    let detail = ctx.client()?.review_with_comments(
+    let client = ctx.client()?;
+    let interactive = is_interactive_tty(ctx);
+
+    let (revision, digest) = match resolve_explicit_rev_and_digest(
+        args.revision,
+        args.digest.as_deref(),
+        interactive,
+        "review",
+    )? {
+        Some((r, d)) => (r, d.to_string()),
+        None => {
+            let detail = client.detail(&args.task, Some(4096))?;
+            let evidence = detail.evidence_digest.clone().ok_or_else(|| {
+                ExitError::new(
+                    ExitCode::PreconditionRefused,
+                    format!("task {} has no evidence_digest ready for review", detail.id),
+                )
+            })?;
+            if let Some(conflict) = &detail.conflict {
+                return Err(ExitError::new(
+                    ExitCode::PreconditionRefused,
+                    format!("cannot review due to repository drift: {conflict}"),
+                )
+                .into());
+            }
+            println!("{}", ctx.printer.format_detail(&detail));
+            let verb = if accept { "ACCEPT" } else { "REJECT" };
+            confirm_tty(&format!(
+                "{verb} candidate for {} at revision {} (evidence {})?",
+                short_id(&detail.id),
+                detail.revision,
+                short_id(&evidence)
+            ))?;
+            (detail.revision, evidence)
+        }
+    };
+
+    let detail = client.review_with_comments(
         &args.task,
         revision,
-        digest,
+        &digest,
         &actor,
         accept,
         args.comments.clone(),
@@ -395,10 +558,22 @@ pub fn handle_review(ctx: &CliContext, args: &ReviewArgs) -> Result<()> {
 }
 
 pub fn handle_retry(ctx: &CliContext, args: &RetryArgs) -> Result<()> {
-    let revision = args.revision.context("--revision is required")?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let actor = ctx.resolve_actor(&cwd)?;
     let client = ctx.client()?;
+    let revision = match args.revision {
+        Some(rev) => rev,
+        None => {
+            if !is_interactive_tty(ctx) {
+                return Err(ExitError::new(
+                    ExitCode::Usage,
+                    "non-interactive `retry` requires explicit --revision",
+                )
+                .into());
+            }
+            client.detail(&args.task, None)?.revision
+        }
+    };
     let retried = client.retry(
         &args.task,
         revision,
@@ -412,7 +587,7 @@ pub fn handle_retry(ctx: &CliContext, args: &RetryArgs) -> Result<()> {
         let outcome = client.run(&retried.id, retried.revision)?;
         ctx.printer.print_detail(&outcome.detail)?;
         if !outcome.succeeded {
-            return Err(crate::cli::transport::ExitError::new(
+            return Err(ExitError::new(
                 helpers::classify_run_exit_code(&outcome.detail),
                 "attempt failed; inspect the recorded task and preserved workspace",
             )
@@ -425,53 +600,180 @@ pub fn handle_retry(ctx: &CliContext, args: &RetryArgs) -> Result<()> {
 }
 
 pub fn handle_cancel(ctx: &CliContext, args: &CancelArgs) -> Result<()> {
-    let revision = args.revision.context("--revision is required")?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let client = ctx.client()?;
+    let revision = match args.revision {
+        Some(rev) => rev,
+        None => {
+            if !is_interactive_tty(ctx) {
+                return Err(ExitError::new(
+                    ExitCode::Usage,
+                    "non-interactive `cancel` requires explicit --revision",
+                )
+                .into());
+            }
+            let detail = client.detail(&args.task, None)?;
+            confirm_tty(&format!(
+                "Cancel task {} (status {}, revision {})?",
+                short_id(&detail.id),
+                detail.status,
+                detail.revision
+            ))?;
+            detail.revision
+        }
+    };
     let by = match &ctx.by {
         Some(b) => Some(b.clone()),
         None => ctx.resolve_actor(&cwd).ok(),
     };
-    let detail = ctx.client()?.cancel(&args.task, revision, by.as_deref())?;
+    let detail = client.cancel(&args.task, revision, by.as_deref())?;
     ctx.printer.print_detail(&detail)
 }
 
 pub fn handle_reconcile(ctx: &CliContext, args: &ReconcileArgs) -> Result<()> {
-    let revision = args.revision.context("--revision is required")?;
-    helpers::run_board_reconcile(ctx, &args.task, revision)
+    let client = ctx.client()?;
+    let revision = match args.revision {
+        Some(rev) => rev,
+        None => {
+            if !is_interactive_tty(ctx) {
+                return Err(ExitError::new(
+                    ExitCode::Usage,
+                    "non-interactive `reconcile` requires explicit --revision",
+                )
+                .into());
+            }
+            let detail = client.detail(&args.task, None)?;
+            confirm_tty(&format!(
+                "Mark interrupted task {} (revision {}) as unknown?",
+                short_id(&detail.id),
+                detail.revision
+            ))?;
+            detail.revision
+        }
+    };
+    let detail = client.reconcile(&args.task, revision)?;
+    ctx.printer.print_detail(&detail)
 }
 
 pub fn handle_apply(ctx: &CliContext, args: &ApplyArgs) -> Result<()> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let client = ctx.client()?;
     match &args.subcommand {
         Some(ApplySubcmd::Prepare { task, worktree }) => {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let actor = ctx.resolve_actor(&cwd)?;
-            let mut ctx = ctx.clone();
-            ctx.by = Some(actor);
-            helpers::run_integration_prepare(&ctx, task, *worktree)
+            let target = if *worktree {
+                crate::integration::IntegrationTarget::Worktree
+            } else {
+                crate::integration::IntegrationTarget::Checkout
+            };
+            let detail = client.prepare_integration(task, &actor, target)?;
+            ctx.printer.print_detail(&detail)
         }
-        Some(ApplySubcmd::Show { task }) => helpers::run_integration_show(ctx, task),
+        Some(ApplySubcmd::Show { task }) => {
+            let detail = client.detail(task, None)?;
+            crate::cli::output::print_pretty_json(&detail.integration)
+        }
         Some(ApplySubcmd::Rollback {
             task,
             revision,
             digest,
         }) => {
-            let revision = revision.context("--revision is required")?;
-            let digest = digest.as_deref().context("--digest is required")?;
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let actor = ctx.resolve_actor(&cwd)?;
-            let mut ctx = ctx.clone();
-            ctx.by = Some(actor);
-            helpers::run_integration_apply_or_rollback(&ctx, task, revision, digest, true)
+            let (rev, dig) = match resolve_explicit_rev_and_digest(
+                *revision,
+                digest.as_deref(),
+                is_interactive_tty(ctx),
+                "apply rollback",
+            )? {
+                Some((r, d)) => (r, d.to_string()),
+                None => {
+                    let detail = client.detail(task, None)?;
+                    let record = detail.integration.as_ref().ok_or_else(|| {
+                        ExitError::new(
+                            ExitCode::PreconditionRefused,
+                            "task has no integration record to roll back",
+                        )
+                    })?;
+                    confirm_tty(&format!(
+                        "Roll back applied integration for {} (revision {}, plan {})?",
+                        short_id(&detail.id),
+                        record.revision,
+                        short_id(&record.plan_digest)
+                    ))?;
+                    (record.revision, record.plan_digest.clone())
+                }
+            };
+            let d = client.integrate(task, rev, &dig, &actor, true)?;
+            ctx.printer.print_detail(&d)?;
+            ensure!(
+                d.integration
+                    .as_ref()
+                    .is_some_and(|r| r.status == "rolled_back"),
+                "source integration needs attention; inspect its recorded state"
+            );
+            Ok(())
         }
         None => {
-            let task = args.task.as_deref().context("missing <TASK> for apply")?;
-            let revision = args.revision.context("--revision is required")?;
-            let digest = args.digest.as_deref().context("--digest is required")?;
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let task = args
+                .task
+                .as_deref()
+                .ok_or_else(|| ExitError::new(ExitCode::Usage, "missing <TASK> for apply"))?;
             let actor = ctx.resolve_actor(&cwd)?;
-            let mut ctx = ctx.clone();
-            ctx.by = Some(actor);
-            helpers::run_integration_apply_or_rollback(&ctx, task, revision, digest, false)
+            let interactive = is_interactive_tty(ctx);
+            let (rev, dig) = match resolve_explicit_rev_and_digest(
+                args.revision,
+                args.digest.as_deref(),
+                interactive,
+                "apply",
+            )? {
+                Some((r, d)) => (r, d.to_string()),
+                None => {
+                    let detail = client.detail(task, None)?;
+                    let prepared_detail = match &detail.integration {
+                        Some(rec) if rec.status == "prepared" => detail,
+                        _ => {
+                            let target = if args.worktree {
+                                crate::integration::IntegrationTarget::Worktree
+                            } else {
+                                crate::integration::IntegrationTarget::Checkout
+                            };
+                            client.prepare_integration(task, &actor, target)?
+                        }
+                    };
+                    let rec = prepared_detail.integration.as_ref().ok_or_else(|| {
+                        ExitError::new(
+                            ExitCode::PreconditionRefused,
+                            "no integration plan prepared",
+                        )
+                    })?;
+                    println!(
+                        "Integration plan for {} ({:?}): {} file(s)",
+                        short_id(&prepared_detail.id),
+                        rec.target,
+                        rec.files.len()
+                    );
+                    for f in &rec.files {
+                        println!("  - {}", f.path);
+                    }
+                    println!("Plan revision: {}", rec.revision);
+                    println!("Plan digest:   {}", rec.plan_digest);
+                    confirm_tty(&format!(
+                        "Apply unstaged diff for {} at plan revision {}?",
+                        short_id(&prepared_detail.id),
+                        rec.revision
+                    ))?;
+                    (rec.revision, rec.plan_digest.clone())
+                }
+            };
+            let d = client.integrate(task, rev, &dig, &actor, false)?;
+            ctx.printer.print_detail(&d)?;
+            ensure!(
+                d.integration
+                    .as_ref()
+                    .is_some_and(|r| r.status == "applied"),
+                "source integration needs attention; inspect its recorded state"
+            );
+            Ok(())
         }
     }
 }
@@ -486,14 +788,47 @@ pub fn handle_deliver(ctx: &CliContext, args: &DeliverArgs) -> Result<()> {
             branch,
             message_file,
         } => {
-            let digest = digest.as_deref().context("--digest is required")?;
             let actor = ctx.resolve_actor(&cwd)?;
+            let ev_digest = match digest.as_deref() {
+                Some(d) => d.to_string(),
+                None => {
+                    if !is_interactive_tty(ctx) {
+                        return Err(ExitError::new(
+                            ExitCode::Usage,
+                            "non-interactive `deliver commit` requires explicit --digest",
+                        )
+                        .into());
+                    }
+                    let detail = ForgeClient::local_only(ctx.state.clone()).detail(task, None)?;
+                    ensure!(
+                        detail.accepted == Some(true),
+                        "task {} must be accepted before delivery",
+                        detail.id
+                    );
+                    let ev = detail
+                        .evidence_digest
+                        .clone()
+                        .context("missing evidence_digest")?;
+                    println!(
+                        "Deliver commit for {} (branch: {})",
+                        short_id(&detail.id),
+                        branch.as_deref().unwrap_or("<default>")
+                    );
+                    println!("Evidence digest: {ev}");
+                    confirm_tty(&format!(
+                        "Create delivery commit for {} bound to evidence {}?",
+                        short_id(&detail.id),
+                        short_id(&ev)
+                    ))?;
+                    ev
+                }
+            };
             let mut ctx = ctx.clone();
             ctx.by = Some(actor);
             helpers::run_deliver_commit(
                 &ctx,
                 task,
-                digest,
+                &ev_digest,
                 branch.as_deref(),
                 message_file.as_ref(),
             )
@@ -558,4 +893,42 @@ pub fn handle_doctor(ctx: &CliContext) -> Result<()> {
     println!("{} {}", ctx.invoked_name, env!("CARGO_PKG_VERSION"));
     println!("state: {}", ctx.state.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn non_interactive_guards_reject_missing_revision_or_digest() {
+        let err = resolve_explicit_rev_and_digest(None, None, false, "approve").unwrap_err();
+        let exit = err.downcast_ref::<ExitError>().unwrap();
+        assert_eq!(exit.code, ExitCode::Usage);
+
+        let partial = resolve_explicit_rev_and_digest(Some(1), None, true, "approve").unwrap_err();
+        assert_eq!(
+            partial.downcast_ref::<ExitError>().unwrap().code,
+            ExitCode::Usage
+        );
+
+        let both = resolve_explicit_rev_and_digest(Some(2), Some("abc"), false, "approve")
+            .unwrap()
+            .unwrap();
+        assert_eq!(both, (2, "abc"));
+    }
+
+    #[test]
+    fn confirm_tty_accepts_yes_and_declines_empty_or_no_with_exit_130() {
+        let mut out = Vec::new();
+        let mut yes_in = Cursor::new(b"y\n");
+        assert!(confirm_tty_with(&mut yes_in, &mut out, "Proceed").is_ok());
+
+        let mut no_in = Cursor::new(b"\n");
+        let err = confirm_tty_with(&mut no_in, &mut out, "Proceed").unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ExitError>().unwrap().code,
+            ExitCode::Cancelled
+        );
+    }
 }

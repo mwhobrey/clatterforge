@@ -87,8 +87,64 @@ impl Printer {
         if self.json {
             return self.print_json(&detail);
         }
-        println!("{}", board::render_detail(detail));
+        println!("{}", self.format_detail(detail));
         Ok(())
+    }
+
+    pub fn format_detail(&self, detail: &Detail) -> String {
+        let mut out = board::render_detail(detail);
+        let (process_verdict, verification_verdict) = match detail.attempts.last() {
+            Some(last) => {
+                let outcome = last.outcome.as_deref().unwrap_or(detail.status.as_str());
+                let proc_str = if outcome.contains("verification") || outcome == "awaiting_review" {
+                    "exited (see attempt outcome)".to_string()
+                } else {
+                    outcome.to_string()
+                };
+                let ver_str = match detail.status.as_str() {
+                    "awaiting_review" | "accepted" | "rejected" => "passed".to_string(),
+                    _ if outcome.contains("verification") || outcome.contains("verify") => {
+                        format!("failed ({outcome})")
+                    }
+                    "verifying" => "in_progress".to_string(),
+                    _ => "not_passed / pending".to_string(),
+                };
+                (proc_str, ver_str)
+            }
+            None => ("not_run".to_string(), "not_run".to_string()),
+        };
+        let review_verdict = match detail.accepted {
+            Some(true) => format!(
+                "accepted by {}",
+                detail.reviewer.as_deref().unwrap_or("operator")
+            ),
+            Some(false) => format!(
+                "rejected by {}",
+                detail.reviewer.as_deref().unwrap_or("operator")
+            ),
+            None => "pending".to_string(),
+        };
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "{}\n  process:      {}\n  verification: {}\n  review:       {}\n",
+            self.bold("verdicts:"),
+            process_verdict,
+            if verification_verdict == "passed" {
+                self.teal(&verification_verdict)
+            } else {
+                verification_verdict
+            },
+            if detail.accepted == Some(true) {
+                self.teal(&review_verdict)
+            } else if detail.accepted == Some(false) {
+                self.red(&review_verdict)
+            } else {
+                self.orange(&review_verdict)
+            }
+        ));
+        out
     }
 }
 
