@@ -28,12 +28,40 @@ def resolve_binary(bin_dir: Path, name: str) -> Path:
     return candidate
 
 
-def run_cli(
-    exe: Path, args: list[str], cwd: Path, state_dir: Path
-) -> subprocess.CompletedProcess[str]:
+def isolated_env(home_root: Path, state_dir: Path | None = None) -> dict[str, str]:
     env = os.environ.copy()
-    env["CLATTERFORGE_STATE"] = str(state_dir)
-    env.pop("CONDUCTOR_STATE", None)
+    for var in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "CONDUCTOR_STATE",
+        "CLATTERFORGE_TOKEN",
+    ):
+        env.pop(var, None)
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_SYSTEM"] = os.devnull
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["HOME"] = str(home_root)
+    env["USERPROFILE"] = str(home_root)
+    env["APPDATA"] = str(home_root / "AppData" / "Roaming")
+    env["LOCALAPPDATA"] = str(home_root / "AppData" / "Local")
+    env["XDG_CONFIG_HOME"] = str(home_root / ".config")
+    env["XDG_DATA_HOME"] = str(home_root / ".local" / "share")
+    env["CLATTERFORGE_CONFIG"] = str(home_root / "nonexistent-cli.toml")
+    if state_dir is not None:
+        env["CLATTERFORGE_STATE"] = str(state_dir)
+    else:
+        env.pop("CLATTERFORGE_STATE", None)
+    return env
+
+
+def run_cli(
+    exe: Path, args: list[str], cwd: Path, state_dir: Path, home_root: Path
+) -> subprocess.CompletedProcess[str]:
+    env = isolated_env(home_root, state_dir)
     return subprocess.run(
         [str(exe), *args],
         cwd=str(cwd),
@@ -45,37 +73,60 @@ def run_cli(
     )
 
 
-def init_disposable_repo(repo_dir: Path) -> None:
+def init_disposable_repo(repo_dir: Path, home_root: Path) -> None:
     repo_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q"], cwd=str(repo_dir), check=True)
+    env = isolated_env(home_root, None)
+    subprocess.run(["git", "init", "-q"], cwd=str(repo_dir), env=env, check=True)
     subprocess.run(
-        ["git", "config", "user.name", "Clatterforge Smoke"], cwd=str(repo_dir), check=True
+        ["git", "config", "core.autocrlf", "false"], cwd=str(repo_dir), env=env, check=True
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Clatterforge Smoke"],
+        cwd=str(repo_dir),
+        env=env,
+        check=True,
     )
     subprocess.run(
         ["git", "config", "user.email", "smoke@example.invalid"],
         cwd=str(repo_dir),
+        env=env,
         check=True,
     )
     (repo_dir / "README.md").write_text("# Smoke Repo\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "add", "README.md"], cwd=str(repo_dir), env=env, check=True)
     subprocess.run(
-        ["git", "commit", "-q", "-m", "initial"], cwd=str(repo_dir), check=True
+        [
+            "git",
+            "-c",
+            "core.hooksPath=",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ],
+        cwd=str(repo_dir),
+        env=env,
+        check=True,
     )
 
 
-def verify_binary(exe: Path, name: str, repo_dir: Path, state_dir: Path) -> None:
-    ver = run_cli(exe, ["--version"], repo_dir, state_dir)
+def verify_binary(
+    exe: Path, name: str, repo_dir: Path, state_dir: Path, home_root: Path
+) -> None:
+    ver = run_cli(exe, ["--version"], repo_dir, state_dir, home_root)
     if ver.returncode != 0 or not ver.stdout.strip():
         raise RuntimeError(f"{name} --version failed ({ver.returncode}): {ver.stderr}")
 
-    help_res = run_cli(exe, ["--help"], repo_dir, state_dir)
+    help_res = run_cli(exe, ["--help"], repo_dir, state_dir, home_root)
     if help_res.returncode != 0:
         raise RuntimeError(f"{name} --help failed ({help_res.returncode}): {help_res.stderr}")
     for token in ("new", "status", "approve", "run", "review", "doctor", "completions"):
         if token not in help_res.stdout:
             raise RuntimeError(f"{name} --help missing command '{token}'")
 
-    doc = run_cli(exe, ["doctor", "--json"], repo_dir, state_dir)
+    doc = run_cli(exe, ["doctor", "--json"], repo_dir, state_dir, home_root)
     if doc.returncode != 0:
         raise RuntimeError(f"{name} doctor --json failed ({doc.returncode}): {doc.stderr}")
     report = json.loads(doc.stdout)
@@ -88,7 +139,7 @@ def verify_binary(exe: Path, name: str, repo_dir: Path, state_dir: Path) -> None
     if not report["git"].get("cwd_repo"):
         raise RuntimeError(f"{name} doctor did not detect disposable Git checkout")
 
-    status = run_cli(exe, ["status", "--json"], repo_dir, state_dir)
+    status = run_cli(exe, ["status", "--json"], repo_dir, state_dir, home_root)
     if status.returncode != 0:
         raise RuntimeError(f"{name} status --json failed ({status.returncode}): {status.stderr}")
     rows = json.loads(status.stdout)
@@ -96,7 +147,9 @@ def verify_binary(exe: Path, name: str, repo_dir: Path, state_dir: Path) -> None
         raise RuntimeError(f"Expected empty board [] on fresh state, got {rows!r}")
 
     for shell in ("bash", "powershell"):
-        comp = run_cli(exe, ["completions", shell, "--alias", "forge"], repo_dir, state_dir)
+        comp = run_cli(
+            exe, ["completions", shell, "--alias", "forge"], repo_dir, state_dir, home_root
+        )
         if comp.returncode != 0:
             raise RuntimeError(
                 f"{name} completions {shell} failed ({comp.returncode}): {comp.stderr}"
@@ -121,12 +174,14 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="clatterforge-cli-smoke-") as tmp:
         tmp_path = Path(tmp)
+        home_root = tmp_path / "home"
+        home_root.mkdir(parents=True, exist_ok=True)
         repo_dir = tmp_path / "repo"
-        init_disposable_repo(repo_dir)
+        init_disposable_repo(repo_dir, home_root)
         for idx, name in enumerate(BIN_NAMES):
             exe = resolve_binary(bin_dir, name)
             state_dir = tmp_path / f"state-{idx}"
-            verify_binary(exe, name, repo_dir, state_dir)
+            verify_binary(exe, name, repo_dir, state_dir, home_root)
             print(f"[ok] {name} ({exe.name}) passed smoke checks")
 
     return 0

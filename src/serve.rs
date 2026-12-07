@@ -280,16 +280,28 @@ async fn with_session_db<T: Send + 'static>(
 
 fn error_response(err: anyhow::Error) -> Response {
     let message = err.to_string();
+    let lower = message.to_ascii_lowercase();
     let status = if message.starts_with("no task id matches")
         || message.starts_with("ambiguous task id prefix")
         || message.contains("unknown policy id")
     {
         StatusCode::NOT_FOUND
-    } else if message.contains("revision conflict")
-        || message.starts_with("global stop is engaged")
-        || message.contains("already revoked")
-        || message.contains("is not engaged")
-        || message.starts_with("cannot delete task:")
+    } else if lower.contains("revision conflict")
+        || lower.starts_with("global stop is engaged")
+        || lower.contains("already revoked")
+        || lower.contains("is not engaged")
+        || lower.starts_with("cannot delete task:")
+        || lower.contains("does not match")
+        || lower.contains("digest mismatch")
+        || lower.contains("cannot approve")
+        || lower.contains("cannot review")
+        || lower.contains("cannot cancel")
+        || lower.contains("cannot integrate")
+        || lower.contains("cannot reconcile")
+        || lower.contains("cannot retry")
+        || lower.contains("repository drift")
+        || lower.contains("repository changed since")
+        || lower.contains("must be accepted before")
     {
         StatusCode::CONFLICT
     } else if message.contains("requires an actor") {
@@ -300,8 +312,19 @@ fn error_response(err: anyhow::Error) -> Response {
     (status, message).into_response()
 }
 
-async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"status": "ok"}))
+pub fn state_fingerprint(root: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    let canon = crate::repository::canonical(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut hasher = Sha256::new();
+    hasher.update(canon.to_string_lossy().as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+async fn health(State(state): State<Arc<ServeState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "state_id": state_fingerprint(&state.root),
+    }))
 }
 
 async fn get_me(State(state): State<Arc<ServeState>>, headers: HeaderMap) -> Response {
@@ -1405,7 +1428,14 @@ async fn post_run(
     match tokio::task::spawn_blocking(move || TaskService::open(&root)?.run(&id, body.revision))
         .await
     {
-        Ok(Ok(outcome)) => Json(outcome.detail).into_response(),
+        Ok(Ok(outcome)) => (
+            [(
+                HeaderName::from_static("x-clatterforge-run-succeeded"),
+                if outcome.succeeded { "true" } else { "false" },
+            )],
+            Json(outcome.detail),
+        )
+            .into_response(),
         Ok(Err(err)) => error_response(err),
         Err(join_err) => (StatusCode::INTERNAL_SERVER_ERROR, join_err.to_string()).into_response(),
     }

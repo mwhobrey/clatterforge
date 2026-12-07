@@ -4,7 +4,7 @@ use crate::cli::build_command;
 use crate::cli::transport::{ExitCode, ExitError};
 use anyhow::Result;
 use clap::{Command, ValueEnum};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Shell {
@@ -26,24 +26,26 @@ pub struct CompletionsArgs {
 }
 
 #[derive(Debug, Clone)]
-struct LeafEntry {
+struct CommandNode {
+    path: Vec<String>,
     name: String,
     about: String,
     flags: Vec<String>,
+    subcommands: Vec<CommandNode>,
 }
 
 #[derive(Debug, Clone)]
-struct TopEntry {
-    name: String,
-    about: String,
-    flags: Vec<String>,
-    subcommands: Vec<LeafEntry>,
+struct GlobalFlagInfo {
+    long: Option<String>,
+    short: Option<char>,
+    takes_value: bool,
 }
 
 #[derive(Debug, Clone)]
 struct CommandSchema {
     global_flags: Vec<String>,
-    commands: Vec<TopEntry>,
+    value_global_flags: Vec<String>,
+    commands: Vec<CommandNode>,
 }
 
 /// Validates a shell command or alias identifier against `^[A-Za-z0-9_-]+$`.
@@ -82,6 +84,17 @@ fn collect_flags(cmd: &Command) -> Vec<String> {
     flags.into_iter().collect()
 }
 
+fn collect_global_flag_info(cmd: &Command) -> Vec<GlobalFlagInfo> {
+    cmd.get_arguments()
+        .filter(|arg| !arg.is_hide_set() && (arg.get_long().is_some() || arg.get_short().is_some()))
+        .map(|arg| GlobalFlagInfo {
+            long: arg.get_long().map(|l| format!("--{l}")),
+            short: arg.get_short(),
+            takes_value: arg.get_num_args().is_some_and(|r| r.takes_values()),
+        })
+        .collect()
+}
+
 fn extract_about(cmd: &Command) -> String {
     cmd.get_about()
         .map(|s| {
@@ -95,34 +108,54 @@ fn extract_about(cmd: &Command) -> String {
         .unwrap_or_default()
 }
 
-fn collect_schema(cmd: &Command) -> CommandSchema {
-    let global_flags = collect_flags(cmd);
-    let mut commands = Vec::new();
+fn collect_node(cmd: &Command, prefix: &[String]) -> Vec<CommandNode> {
+    let mut out = Vec::new();
     for sub in cmd.get_subcommands() {
         if sub.is_hide_set() || sub.get_name() == "help" {
             continue;
         }
-        let mut subcommands = Vec::new();
-        for leaf in sub.get_subcommands() {
-            if leaf.is_hide_set() || leaf.get_name() == "help" {
-                continue;
-            }
-            subcommands.push(LeafEntry {
-                name: leaf.get_name().to_string(),
-                about: extract_about(leaf),
-                flags: collect_flags(leaf),
-            });
-        }
-        commands.push(TopEntry {
+        let mut path = prefix.to_vec();
+        path.push(sub.get_name().to_string());
+        let subcommands = collect_node(sub, &path);
+        out.push(CommandNode {
             name: sub.get_name().to_string(),
             about: extract_about(sub),
             flags: collect_flags(sub),
             subcommands,
+            path,
         });
+    }
+    out
+}
+
+fn collect_schema(cmd: &Command) -> CommandSchema {
+    let infos = collect_global_flag_info(cmd);
+    let mut global_flags = collect_flags(cmd);
+    if !global_flags.iter().any(|f| f == "--help") {
+        global_flags.push("--help".into());
+    }
+    let mut value_global_flags = Vec::new();
+    for info in infos {
+        if info.takes_value {
+            if let Some(long) = info.long {
+                value_global_flags.push(long);
+            }
+            if let Some(short) = info.short {
+                value_global_flags.push(format!("-{short}"));
+            }
+        }
     }
     CommandSchema {
         global_flags,
-        commands,
+        value_global_flags,
+        commands: collect_node(cmd, &[]),
+    }
+}
+
+fn flatten_nodes<'a>(nodes: &'a [CommandNode], out: &mut Vec<&'a CommandNode>) {
+    for node in nodes {
+        out.push(node);
+        flatten_nodes(&node.subcommands, out);
     }
 }
 
@@ -140,63 +173,66 @@ fn escape_powershell(s: &str) -> String {
 
 fn generate_bash(schema: &CommandSchema, target: &str, alias: Option<&str>) -> String {
     let fn_name = format!("_clatterforge_complete_{}", sanitize_ident(target));
+    let mut all_nodes = Vec::new();
+    flatten_nodes(&schema.commands, &mut all_nodes);
+
     let top_words: Vec<&str> = schema.commands.iter().map(|c| c.name.as_str()).collect();
+    let value_globals = schema.value_global_flags.join(" ");
+
     let mut out = String::new();
     out.push_str(&format!("# Bash completion for {target}\n"));
     out.push_str(&format!("{fn_name}() {{\n"));
-    out.push_str("    local cur prev cmd subcmd\n");
+    out.push_str("    local cur i word skip_next path\n");
     out.push_str("    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n");
-    out.push_str("    cmd=\"${COMP_WORDS[1]:-}\"\n");
-    out.push_str("    subcmd=\"${COMP_WORDS[2]:-}\"\n\n");
-    out.push_str("    if [[ $COMP_CWORD -eq 1 ]]; then\n");
+    out.push_str("    skip_next=0\n");
+    out.push_str("    path=\"\"\n");
+    out.push_str("    for ((i=1; i<COMP_CWORD; i++)); do\n");
+    out.push_str("        word=\"${COMP_WORDS[i]}\"\n");
+    out.push_str("        if [[ $skip_next -eq 1 ]]; then\n");
+    out.push_str("            skip_next=0\n");
+    out.push_str("            continue\n");
+    out.push_str("        fi\n");
     out.push_str(&format!(
-        "        COMPREPLY=($(compgen -W \"{} {}\" -- \"$cur\"))\n",
+        "        case \" {value_globals} \" in\n            *\" $word \"*) skip_next=1; continue ;;\n        esac\n"
+    ));
+    out.push_str("        case \"$word\" in\n");
+    out.push_str("            --*=*) continue ;;\n");
+    out.push_str("            -*) continue ;;\n");
+    out.push_str("        esac\n");
+    out.push_str("        if [[ -z \"$path\" ]]; then\n");
+    out.push_str("            path=\"$word\"\n");
+    out.push_str("        else\n");
+    out.push_str("            path=\"$path/$word\"\n");
+    out.push_str("        fi\n");
+    out.push_str("    done\n\n");
+
+    out.push_str("    case \"$path\" in\n");
+    out.push_str("        \"\")\n");
+    out.push_str(&format!(
+        "            COMPREPLY=($(compgen -W \"{} {}\" -- \"$cur\"))\n",
         top_words.join(" "),
         schema.global_flags.join(" ")
     ));
-    out.push_str("        return 0\n");
-    out.push_str("    fi\n\n");
-    out.push_str("    case \"$cmd\" in\n");
-    for top in &schema.commands {
-        out.push_str(&format!("        {})\n", top.name));
-        if !top.subcommands.is_empty() {
-            let child_words: Vec<&str> = top.subcommands.iter().map(|s| s.name.as_str()).collect();
-            out.push_str("            if [[ $COMP_CWORD -eq 2 ]]; then\n");
-            out.push_str(&format!(
-                "                COMPREPLY=($(compgen -W \"{} {} {}\" -- \"$cur\"))\n",
-                child_words.join(" "),
-                top.flags.join(" "),
-                schema.global_flags.join(" ")
-            ));
-            out.push_str("                return 0\n");
-            out.push_str("            fi\n");
-            out.push_str("            case \"$subcmd\" in\n");
-            for leaf in &top.subcommands {
-                out.push_str(&format!("                {})\n", leaf.name));
-                out.push_str(&format!(
-                    "                    COMPREPLY=($(compgen -W \"{} {} {}\" -- \"$cur\"))\n",
-                    leaf.flags.join(" "),
-                    top.flags.join(" "),
-                    schema.global_flags.join(" ")
-                ));
-                out.push_str("                    return 0\n");
-                out.push_str("                    ;;\n");
-            }
-            out.push_str("            esac\n");
-        }
+    out.push_str("            ;;\n");
+    for node in &all_nodes {
+        let key = node.path.join("/");
+        let children: Vec<&str> = node.subcommands.iter().map(|s| s.name.as_str()).collect();
+        out.push_str(&format!("        \"{key}\")\n"));
         out.push_str(&format!(
-            "            COMPREPLY=($(compgen -W \"{} {}\" -- \"$cur\"))\n",
-            top.flags.join(" "),
+            "            COMPREPLY=($(compgen -W \"{} {} {}\" -- \"$cur\"))\n",
+            children.join(" "),
+            node.flags.join(" "),
             schema.global_flags.join(" ")
         ));
-        out.push_str("            return 0\n");
         out.push_str("            ;;\n");
     }
-    out.push_str("    esac\n");
+    out.push_str("        *)\n");
     out.push_str(&format!(
-        "    COMPREPLY=($(compgen -W \"{}\" -- \"$cur\"))\n",
+        "            COMPREPLY=($(compgen -W \"{}\" -- \"$cur\"))\n",
         schema.global_flags.join(" ")
     ));
+    out.push_str("            ;;\n");
+    out.push_str("    esac\n");
     out.push_str("}\n");
     out.push_str(&format!("complete -F {fn_name} {target}\n"));
     if let Some(alias_name) = alias {
@@ -210,69 +246,92 @@ fn generate_bash(schema: &CommandSchema, target: &str, alias: Option<&str>) -> S
 
 fn generate_zsh(schema: &CommandSchema, target: &str, alias: Option<&str>) -> String {
     let fn_name = format!("_{}", sanitize_ident(target));
+    let mut all_nodes = Vec::new();
+    flatten_nodes(&schema.commands, &mut all_nodes);
     let mut header_cmds = vec![target.to_string()];
     if let Some(a) = alias {
         header_cmds.push(a.to_string());
     }
+    let value_globals = schema.value_global_flags.join("|");
+    let global_quoted: Vec<String> = schema
+        .global_flags
+        .iter()
+        .map(|f| format!("'{f}'"))
+        .collect();
 
     let mut out = String::new();
     out.push_str(&format!("#compdef {}\n\n", header_cmds.join(" ")));
     out.push_str(&format!("{fn_name}() {{\n"));
     out.push_str("    local -a commands subcommands flags\n");
-    out.push_str("    if (( CURRENT == 2 )); then\n");
-    out.push_str("        commands=(\n");
+    out.push_str("    local cur=\"${words[CURRENT]}\" cmd_path=\"\" skip_next=0 i word\n");
+    out.push_str("    for ((i = 2; i < CURRENT; i++)); do\n");
+    out.push_str("        word=\"${words[i]}\"\n");
+    out.push_str("        if (( skip_next )); then\n");
+    out.push_str("            skip_next=0\n");
+    out.push_str("            continue\n");
+    out.push_str("        fi\n");
+    if !value_globals.is_empty() {
+        out.push_str(&format!("        case \"$word\" in\n            {value_globals}) skip_next=1; continue ;;\n        esac\n"));
+    }
+    out.push_str("        case \"$word\" in\n            --*=*|-*) continue ;;\n        esac\n");
+    out.push_str("        if [[ -z \"$cmd_path\" ]]; then\n");
+    out.push_str("            cmd_path=\"$word\"\n");
+    out.push_str("        else\n");
+    out.push_str("            cmd_path=\"$cmd_path/$word\"\n");
+    out.push_str("        fi\n");
+    out.push_str("    done\n\n");
+
+    out.push_str("    case \"$cmd_path\" in\n");
+    out.push_str("        \"\")\n");
+    out.push_str("            if [[ \"$cur\" == -* ]]; then\n");
+    out.push_str(&format!(
+        "                flags=({})\n",
+        global_quoted.join(" ")
+    ));
+    out.push_str("                compadd -- $flags\n");
+    out.push_str("                return\n");
+    out.push_str("            fi\n");
+    out.push_str("            commands=(\n");
     for top in &schema.commands {
         let desc = escape_single_quoted(&top.about);
-        out.push_str(&format!("            '{}:{}'\n", top.name, desc));
+        out.push_str(&format!("                '{}:{}'\n", top.name, desc));
     }
-    out.push_str("        )\n");
-    out.push_str("        _describe -t commands 'command' commands\n");
-    out.push_str("        return\n");
-    out.push_str("    fi\n\n");
-    out.push_str("    case \"$words[2]\" in\n");
-    for top in &schema.commands {
-        out.push_str(&format!("        {})\n", top.name));
-        if !top.subcommands.is_empty() {
-            out.push_str("            if (( CURRENT == 3 )); then\n");
+    out.push_str("            )\n");
+    out.push_str("            _describe -t commands 'command' commands\n");
+    out.push_str("            ;;\n");
+
+    for node in &all_nodes {
+        let key = node.path.join("/");
+        out.push_str(&format!("        \"{key}\")\n"));
+        if !node.subcommands.is_empty() {
+            out.push_str("            if [[ \"$cur\" != -* ]]; then\n");
             out.push_str("                subcommands=(\n");
-            for leaf in &top.subcommands {
-                let desc = escape_single_quoted(&leaf.about);
-                out.push_str(&format!("                    '{}:{}'\n", leaf.name, desc));
+            for child in &node.subcommands {
+                let desc = escape_single_quoted(&child.about);
+                out.push_str(&format!("                    '{}:{}'\n", child.name, desc));
             }
             out.push_str("                )\n");
             out.push_str("                _describe -t subcommands 'subcommand' subcommands\n");
             out.push_str("                return\n");
             out.push_str("            fi\n");
-            out.push_str("            case \"$words[3]\" in\n");
-            for leaf in &top.subcommands {
-                let all_flags: Vec<String> = leaf
-                    .flags
-                    .iter()
-                    .chain(top.flags.iter())
-                    .chain(schema.global_flags.iter())
-                    .map(|f| format!("'{f}'"))
-                    .collect();
-                out.push_str(&format!("                {})\n", leaf.name));
-                out.push_str(&format!(
-                    "                    flags=({})\n",
-                    all_flags.join(" ")
-                ));
-                out.push_str("                    compadd -- $flags\n");
-                out.push_str("                    return\n");
-                out.push_str("                    ;;\n");
-            }
-            out.push_str("            esac\n");
         }
-        let top_flags: Vec<String> = top
+        let all_flags: Vec<String> = node
             .flags
             .iter()
             .chain(schema.global_flags.iter())
             .map(|f| format!("'{f}'"))
             .collect();
-        out.push_str(&format!("            flags=({})\n", top_flags.join(" ")));
+        out.push_str(&format!("            flags=({})\n", all_flags.join(" ")));
         out.push_str("            compadd -- $flags\n");
         out.push_str("            ;;\n");
     }
+    out.push_str("        *)\n");
+    out.push_str(&format!(
+        "            flags=({})\n",
+        global_quoted.join(" ")
+    ));
+    out.push_str("            compadd -- $flags\n");
+    out.push_str("            ;;\n");
     out.push_str("    esac\n");
     out.push_str("}\n");
     out.push_str(&format!("compdef {fn_name} {target}\n"));
@@ -283,6 +342,59 @@ fn generate_zsh(schema: &CommandSchema, target: &str, alias: Option<&str>) -> St
         out.push_str(&format!("compdef {fn_name} {alias_name}\n"));
     }
     out
+}
+
+fn emit_fish_node(out: &mut String, target: &str, node: &CommandNode, ancestors: &[String]) {
+    let cond = if ancestors.is_empty() {
+        "__fish_use_subcommand".to_string()
+    } else {
+        let seen_parts: Vec<String> = ancestors
+            .iter()
+            .map(|a| format!("__fish_seen_subcommand_from {a}"))
+            .collect();
+        if node.subcommands.is_empty() {
+            seen_parts.join("; and ")
+        } else {
+            let child_names: Vec<&str> = node.subcommands.iter().map(|c| c.name.as_str()).collect();
+            format!(
+                "{}; and not __fish_seen_subcommand_from {}",
+                seen_parts.join("; and "),
+                child_names.join(" ")
+            )
+        }
+    };
+    let desc = escape_fish(&node.about);
+    out.push_str(&format!(
+        "complete -c {target} -f -n '{cond}' -a {} -d '{}'\n",
+        node.name, desc
+    ));
+
+    let self_seen: Vec<String> = node
+        .path
+        .iter()
+        .map(|p| format!("__fish_seen_subcommand_from {p}"))
+        .collect();
+    let flag_cond = if node.subcommands.is_empty() {
+        self_seen.join("; and ")
+    } else {
+        let child_names: Vec<&str> = node.subcommands.iter().map(|c| c.name.as_str()).collect();
+        format!(
+            "{}; and not __fish_seen_subcommand_from {}",
+            self_seen.join("; and "),
+            child_names.join(" ")
+        )
+    };
+    for flag in &node.flags {
+        if let Some(long) = flag.strip_prefix("--") {
+            out.push_str(&format!(
+                "complete -c {target} -n '{flag_cond}' -l {long}\n"
+            ));
+        }
+    }
+
+    for child in &node.subcommands {
+        emit_fish_node(out, target, child, &node.path);
+    }
 }
 
 fn generate_fish(schema: &CommandSchema, target: &str, alias: Option<&str>) -> String {
@@ -300,34 +412,7 @@ fn generate_fish(schema: &CommandSchema, target: &str, alias: Option<&str>) -> S
     out.push('\n');
 
     for top in &schema.commands {
-        let desc = escape_fish(&top.about);
-        out.push_str(&format!(
-            "complete -c {target} -f -n '__fish_use_subcommand' -a {} -d '{}'\n",
-            top.name, desc
-        ));
-        for flag in &top.flags {
-            if let Some(long) = flag.strip_prefix("--") {
-                out.push_str(&format!(
-                    "complete -c {target} -n '__fish_seen_subcommand_from {}' -l {long}\n",
-                    top.name
-                ));
-            }
-        }
-        for leaf in &top.subcommands {
-            let leaf_desc = escape_fish(&leaf.about);
-            out.push_str(&format!(
-                "complete -c {target} -f -n '__fish_seen_subcommand_from {}; and not __fish_seen_subcommand_from {}' -a {} -d '{}'\n",
-                top.name, leaf.name, leaf.name, leaf_desc
-            ));
-            for flag in &leaf.flags {
-                if let Some(long) = flag.strip_prefix("--") {
-                    out.push_str(&format!(
-                        "complete -c {target} -n '__fish_seen_subcommand_from {}; and __fish_seen_subcommand_from {}' -l {long}\n",
-                        top.name, leaf.name
-                    ));
-                }
-            }
-        }
+        emit_fish_node(&mut out, target, top, &[]);
     }
 
     if let Some(alias_name) = alias {
@@ -344,15 +429,46 @@ fn generate_fish(schema: &CommandSchema, target: &str, alias: Option<&str>) -> S
 }
 
 fn generate_powershell(schema: &CommandSchema, target: &str, alias: Option<&str>) -> String {
+    let mut all_nodes = Vec::new();
+    flatten_nodes(&schema.commands, &mut all_nodes);
+
+    let mut subcommands_by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut flags_by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for node in &all_nodes {
+        let key = node.path.join("/");
+        if !node.subcommands.is_empty() {
+            subcommands_by_path.insert(
+                key.clone(),
+                node.subcommands.iter().map(|c| c.name.clone()).collect(),
+            );
+        }
+        flags_by_path.insert(key, node.flags.clone());
+    }
+
     let mut out = String::new();
     out.push_str(&format!("# PowerShell completion for {target}\n"));
     out.push_str("$__clatterforgeCompleter = {\n");
     out.push_str("    param($wordToComplete, $commandAst, $cursorPosition)\n");
+    out.push_str("    $valueGlobals = @(\n");
+    for vg in &schema.value_global_flags {
+        out.push_str(&format!("        '{}'\n", escape_powershell(vg)));
+    }
+    out.push_str("    )\n");
     out.push_str("    $tokens = @()\n");
-    out.push_str("    foreach ($elem in $commandAst.CommandElements) {\n");
-    out.push_str("        $text = $elem.ToString()\n");
-    out.push_str("        if (-not $text.StartsWith('-')) { $tokens += $text }\n");
+    out.push_str("    $skipNext = $false\n");
+    out.push_str("    $elems = $commandAst.CommandElements\n");
+    out.push_str("    for ($i = 1; $i -lt $elems.Count; $i++) {\n");
+    out.push_str("        $text = $elems[$i].ToString()\n");
+    out.push_str("        if ($skipNext) { $skipNext = $false; continue }\n");
+    out.push_str("        if ($valueGlobals -contains $text) { $skipNext = $true; continue }\n");
+    out.push_str("        if ($text.StartsWith('-')) { continue }\n");
+    out.push_str(
+        "        if ($text -eq $wordToComplete -and $i -eq ($elems.Count - 1)) { continue }\n",
+    );
+    out.push_str("        $tokens += $text\n");
     out.push_str("    }\n");
+
     out.push_str("    $topCommands = @(\n");
     for top in &schema.commands {
         let name = escape_powershell(&top.name);
@@ -366,22 +482,21 @@ fn generate_powershell(schema: &CommandSchema, target: &str, alias: Option<&str>
         ));
     }
     out.push_str("    )\n");
+
     out.push_str("    $subcommands = @{\n");
-    for top in &schema.commands {
-        if !top.subcommands.is_empty() {
-            let vals: Vec<String> = top
-                .subcommands
-                .iter()
-                .map(|s| format!("'{}'", escape_powershell(&s.name)))
-                .collect();
-            out.push_str(&format!(
-                "        '{}' = @({})\n",
-                escape_powershell(&top.name),
-                vals.join(", ")
-            ));
-        }
+    for (path, children) in &subcommands_by_path {
+        let vals: Vec<String> = children
+            .iter()
+            .map(|c| format!("'{}'", escape_powershell(c)))
+            .collect();
+        out.push_str(&format!(
+            "        '{}' = @({})\n",
+            escape_powershell(path),
+            vals.join(", ")
+        ));
     }
     out.push_str("    }\n");
+
     out.push_str("    $flagsByCmd = @{\n");
     let global_list: Vec<String> = schema
         .global_flags
@@ -392,46 +507,38 @@ fn generate_powershell(schema: &CommandSchema, target: &str, alias: Option<&str>
         "        '__global__' = @({})\n",
         global_list.join(", ")
     ));
-    for top in &schema.commands {
-        let mut all_flags: Vec<String> = top.flags.clone();
-        for leaf in &top.subcommands {
-            all_flags.extend(leaf.flags.iter().cloned());
-        }
-        let quoted: Vec<String> = all_flags
+    for (path, flags) in &flags_by_path {
+        let quoted: Vec<String> = flags
             .iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
             .map(|f| format!("'{}'", escape_powershell(f)))
             .collect();
         out.push_str(&format!(
             "        '{}' = @({})\n",
-            escape_powershell(&top.name),
+            escape_powershell(path),
             quoted.join(", ")
         ));
     }
     out.push_str("    }\n\n");
-    out.push_str("    $candidates = @()\n");
+
+    out.push_str("    $cmdPath = $tokens -join '/'\n");
     out.push_str("    if ($wordToComplete.StartsWith('-')) {\n");
-    out.push_str("        $candidates += $flagsByCmd['__global__']\n");
-    out.push_str("        if ($tokens.Count -ge 2 -and $flagsByCmd.ContainsKey($tokens[1])) {\n");
-    out.push_str("            $candidates += $flagsByCmd[$tokens[1]]\n");
+    out.push_str("        $candidates = @() + $flagsByCmd['__global__']\n");
+    out.push_str("        if ($cmdPath -and $flagsByCmd.ContainsKey($cmdPath)) {\n");
+    out.push_str("            $candidates += $flagsByCmd[$cmdPath]\n");
     out.push_str("        }\n");
     out.push_str("        $candidates | Sort-Object -Unique | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object {\n");
     out.push_str("            [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterName', $_)\n");
     out.push_str("        }\n");
     out.push_str("        return\n");
     out.push_str("    }\n");
-    out.push_str(
-        "    if ($tokens.Count -le 1 -or ($tokens.Count -eq 2 -and $wordToComplete -ne '')) {\n",
-    );
+    out.push_str("    if ($tokens.Count -eq 0) {\n");
     out.push_str("        $topCommands | Where-Object { $_.Name -like \"$wordToComplete*\" } | ForEach-Object {\n");
     out.push_str("            [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'Command', $_.Tooltip)\n");
     out.push_str("        }\n");
     out.push_str("        return\n");
     out.push_str("    }\n");
-    out.push_str("    $cmd = $tokens[1]\n");
-    out.push_str("    if ($subcommands.ContainsKey($cmd)) {\n");
-    out.push_str("        $subcommands[$cmd] | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object {\n");
+    out.push_str("    if ($subcommands.ContainsKey($cmdPath)) {\n");
+    out.push_str("        $subcommands[$cmdPath] | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object {\n");
     out.push_str(
         "            [System.Management.Automation.CompletionResult]::new($_, $_, 'Command', $_)\n",
     );
@@ -507,6 +614,11 @@ mod tests {
                     "clatterforge",
                 )
                 .unwrap();
+                let state_token = if matches!(shell, Shell::Fish) {
+                    "-l state"
+                } else {
+                    "--state"
+                };
                 for expected in [
                     "new",
                     "status",
@@ -517,8 +629,13 @@ mod tests {
                     "deliver",
                     "doctor",
                     "completions",
+                    "task",
+                    "plan",
+                    "export",
+                    "import",
                     "clforge",
                     "forge",
+                    state_token,
                 ] {
                     assert!(
                         script.contains(expected),

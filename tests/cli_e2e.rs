@@ -2,7 +2,8 @@ use clatterforge::process::ExecutionPolicy;
 use clatterforge::store::Store;
 use std::{
     fs,
-    net::TcpListener,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
@@ -37,6 +38,37 @@ fn bin_clatter() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_clatter"))
 }
 
+fn isolated_git_env(cmd: &mut Command, home_root: &Path) {
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "CONDUCTOR_STATE",
+        "CLATTERFORGE_TOKEN",
+        "CLATTERFORGE_CONFIG",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.env(
+        "GIT_CONFIG_GLOBAL",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+    )
+    .env(
+        "GIT_CONFIG_SYSTEM",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+    )
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("HOME", home_root)
+    .env("USERPROFILE", home_root)
+    .env("APPDATA", home_root.join("AppData").join("Roaming"))
+    .env("LOCALAPPDATA", home_root.join("AppData").join("Local"))
+    .env("XDG_CONFIG_HOME", home_root.join(".config"))
+    .env("XDG_DATA_HOME", home_root.join(".local").join("share"));
+}
+
 fn run_with_bin(
     exe: &Path,
     cwd: &Path,
@@ -44,12 +76,12 @@ fn run_with_bin(
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> Output {
+    let home_root = state.parent().unwrap_or(state).join("e2e-home");
+    let _ = fs::create_dir_all(&home_root);
     let mut cmd = Command::new(exe);
-    cmd.current_dir(cwd)
-        .env("CLATTERFORGE_STATE", state)
-        .env_remove("CONDUCTOR_STATE")
-        .env_remove("CLATTERFORGE_TOKEN")
-        .args(args);
+    cmd.current_dir(cwd);
+    isolated_git_env(&mut cmd, &home_root);
+    cmd.env("CLATTERFORGE_STATE", state).args(args);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -58,14 +90,17 @@ fn run_with_bin(
 
 fn setup_repo(root: &Path, name: &str) -> PathBuf {
     let repo = root.join(name);
+    let home_root = root.join("e2e-home");
     fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home_root).unwrap();
     for args in [
         vec!["init", "-b", "main"],
         vec!["config", "core.autocrlf", "false"],
     ] {
+        let mut cmd = Command::new("git");
+        isolated_git_env(&mut cmd, &home_root);
         assert!(
-            Command::new("git")
-                .arg("-C")
+            cmd.arg("-C")
                 .arg(&repo)
                 .args(&args)
                 .status()
@@ -75,8 +110,10 @@ fn setup_repo(root: &Path, name: &str) -> PathBuf {
     }
     fs::write(repo.join("README.md"), "# E2E Fixture Repo\n").unwrap();
     fs::write(repo.join("AGENTS.md"), "Keep edits minimal.\n").unwrap();
+    let mut add_cmd = Command::new("git");
+    isolated_git_env(&mut add_cmd, &home_root);
     assert!(
-        Command::new("git")
+        add_cmd
             .arg("-C")
             .arg(&repo)
             .args(["add", "."])
@@ -84,8 +121,10 @@ fn setup_repo(root: &Path, name: &str) -> PathBuf {
             .unwrap()
             .success()
     );
+    let mut commit_cmd = Command::new("git");
+    isolated_git_env(&mut commit_cmd, &home_root);
     assert!(
-        Command::new("git")
+        commit_cmd
             .arg("-C")
             .arg(&repo)
             .args([
@@ -108,31 +147,53 @@ fn setup_repo(root: &Path, name: &str) -> PathBuf {
     repo
 }
 
+fn http_health_ok(port: u16) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(300),
+    ) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let req =
+        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200")
+}
+
 fn spawn_serve(state: &Path, port: u16) -> ServerGuard {
-    let child = Command::new(bin_clatterforge())
+    let mut child = Command::new(bin_clatterforge())
         .arg("--state")
         .arg(state)
+        .env_remove("CLATTERFORGE_CONFIG")
+        .env_remove("CONDUCTOR_STATE")
         .args(["serve", "--port", &port.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let guard = ServerGuard { child };
     let deadline = Instant::now() + Duration::from_secs(15);
     let token_path = state.join("serve-token");
     loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("serve exited prematurely with {status}");
+        }
         if token_path.is_file()
             && fs::read_to_string(&token_path)
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false)
-            && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+            && http_health_ok(port)
         {
             break;
         }
         assert!(Instant::now() < deadline, "serve did not start in time");
         std::thread::sleep(Duration::from_millis(50));
     }
-    guard
+    ServerGuard { child }
 }
 
 #[test]
@@ -398,6 +459,13 @@ fn serve_stop_resume_reconcile_and_completions_work_end_to_end() {
     fs::write(state.join("cli.toml"), format!("local_port = {port}\n")).unwrap();
     let _server = spawn_serve(&state, port);
     let clforge = bin_clforge();
+
+    // Confirm auto-discovery actually bound to HTTP before testing stop/resume.
+    let doc_http = run_with_bin(&clforge, &repo, &state, &["--json", "doctor"], &[]);
+    assert!(doc_http.status.success());
+    let doc_http_json: serde_json::Value = serde_json::from_slice(&doc_http.stdout).unwrap();
+    assert_eq!(doc_http_json["transport"]["mode"], "http");
+    assert_eq!(doc_http_json["transport"]["server_reachable"], true);
 
     // Stop / status / resume through auto-discovered HTTP serve.
     let stop_out = run_with_bin(

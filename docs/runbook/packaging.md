@@ -113,7 +113,7 @@ sh scripts/release/build-cli.sh --out-dir dist/cli
 python3 scripts/release/smoke-cli.py target/cli-release/release
 ```
 
-Both archives ship `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`. Package-manager starter templates live under `packaging/` (`homebrew/clatterforge.rb`, `scoop/clatterforge.json`, `winget/Clatterforge.CLI.yaml`).
+Both archives ship `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md` (run `python scripts/collect-third-party-notices.py` beforehand if generating `THIRD_PARTY_NOTICES.md` on a fresh checkout). Package-manager starter templates live under `packaging/` (`homebrew/clatterforge.rb`, `scoop/clatterforge.json`, `winget/Clatterforge.CLI.yaml`).
 
 ## Code signing
 

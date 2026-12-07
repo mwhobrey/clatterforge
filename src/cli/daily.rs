@@ -90,8 +90,8 @@ pub struct ShowArgs {
     pub task: String,
     #[arg(long)]
     pub no_preview: bool,
-    #[arg(long, default_value_t = 1024)]
-    pub preview_bytes: usize,
+    #[arg(long)]
+    pub preview_bytes: Option<usize>,
 }
 
 #[derive(Args, Debug)]
@@ -234,7 +234,7 @@ pub enum DeliverCmd {
     },
     Push {
         task: String,
-        #[arg(long, default_value = "origin")]
+        #[arg(long = "remote", id = "git_remote", default_value = "origin")]
         remote: String,
     },
     Pr {
@@ -407,12 +407,11 @@ pub fn handle_status(ctx: &CliContext, args: &StatusArgs) -> Result<()> {
         )?;
         let mut filtered = Vec::new();
         for row in rows {
-            if let Ok(detail) = client.detail(&row.id, None) {
-                let repo_path = Path::new(&detail.repository);
-                let repo_canon = canonical(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
-                if repo_canon == root {
-                    filtered.push(row);
-                }
+            let detail = client.detail(&row.id, None)?;
+            let repo_path = Path::new(&detail.repository);
+            let repo_canon = canonical(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+            if repo_canon == root {
+                filtered.push(row);
             }
         }
         rows = filtered;
@@ -421,7 +420,11 @@ pub fn handle_status(ctx: &CliContext, args: &StatusArgs) -> Result<()> {
 }
 
 pub fn handle_show(ctx: &CliContext, args: &ShowArgs) -> Result<()> {
-    helpers::run_board_show(ctx, &args.task, args.no_preview, args.preview_bytes)
+    let bytes = args
+        .preview_bytes
+        .or(ctx.config.preview_bytes)
+        .unwrap_or(1024);
+    helpers::run_board_show(ctx, &args.task, args.no_preview, bytes)
 }
 
 pub fn filter_previews_for_stream<'a>(previews: &'a [Preview], stream: &str) -> Vec<&'a Preview> {
@@ -521,11 +524,16 @@ pub fn handle_logs(ctx: &CliContext, args: &LogsArgs) -> Result<()> {
         )
         .into());
     }
+    if ctx.json && args.follow {
+        return Err(
+            ExitError::new(ExitCode::Usage, "--follow cannot be combined with --json").into(),
+        );
+    }
 
     let client = ctx.client()?;
     let bytes = if args.full { 256 * 1024 } else { 8 * 1024 };
 
-    if ctx.json && !args.follow {
+    if ctx.json {
         let detail = client.detail(task, Some(bytes))?;
         let attempt = detail.attempts.last();
         let previews: Vec<Preview> = attempt
@@ -545,8 +553,10 @@ pub fn handle_logs(ctx: &CliContext, args: &LogsArgs) -> Result<()> {
         }));
     }
 
-    if args.follow && !ctx.json {
-        let mut seen: HashMap<(String, String), usize> = HashMap::new();
+    if args.follow {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut seen_file: HashMap<(String, String), (u64, Vec<u8>)> = HashMap::new();
+        let mut seen_preview: HashMap<(String, String), usize> = HashMap::new();
         let mut last_status: Option<String> = None;
         let mut printed_any = false;
         loop {
@@ -565,7 +575,38 @@ pub fn handle_logs(ctx: &CliContext, args: &LogsArgs) -> Result<()> {
             if let Some(attempt) = detail.attempts.last() {
                 for preview in filter_previews_for_stream(&attempt.previews, &stream) {
                     let key = (attempt.id.clone(), preview.label.clone());
-                    let prev_len = seen.get(&key).copied().unwrap_or(0);
+                    let path = Path::new(&preview.path);
+                    if !preview.path.is_empty()
+                        && path.is_file()
+                        && let Ok(mut file) = std::fs::File::open(path)
+                    {
+                        let entry = seen_file.entry(key.clone()).or_insert((0, Vec::new()));
+                        if file.seek(SeekFrom::Start(entry.0)).is_ok() {
+                            let mut raw = Vec::new();
+                            if file.read_to_end(&mut raw).is_ok() && !raw.is_empty() {
+                                if entry.0 == 0 && entry.1.is_empty() {
+                                    println!(
+                                        "{}",
+                                        ctx.printer.bold(&format!(
+                                            "== {} (attempt {}) ==",
+                                            preview.label, attempt.id
+                                        ))
+                                    );
+                                }
+                                entry.0 += raw.len() as u64;
+                                entry.1.extend_from_slice(&raw);
+                                let (emit, rest) = drain_valid_utf8(&entry.1);
+                                if !emit.is_empty() {
+                                    print!("{emit}");
+                                    let _ = std::io::stdout().flush();
+                                    printed_any = true;
+                                }
+                                entry.1 = rest;
+                            }
+                        }
+                        continue;
+                    }
+                    let prev_len = seen_preview.get(&key).copied().unwrap_or(0);
                     if preview.text.len() > prev_len {
                         if prev_len == 0 {
                             println!(
@@ -582,12 +623,20 @@ pub fn handle_logs(ctx: &CliContext, args: &LogsArgs) -> Result<()> {
                             println!();
                         }
                         let _ = std::io::stdout().flush();
-                        seen.insert(key, preview.text.len());
+                        seen_preview.insert(key, preview.text.len());
                         printed_any = true;
                     }
                 }
             }
             if !is_active_task_status(&detail.status) {
+                for ((_, _), (_, rem)) in seen_file.iter_mut() {
+                    if !rem.is_empty() {
+                        print!("{}", String::from_utf8_lossy(rem));
+                        let _ = std::io::stdout().flush();
+                        rem.clear();
+                        printed_any = true;
+                    }
+                }
                 if !printed_any {
                     println!(
                         "no logs matching stream '{}' for {} (status: {})",
@@ -650,7 +699,41 @@ pub fn handle_logs(ctx: &CliContext, args: &LogsArgs) -> Result<()> {
 }
 
 fn is_active_task_status(status: &str) -> bool {
-    matches!(status, "pending" | "assigned" | "running" | "verifying")
+    matches!(
+        status,
+        "pending" | "assigned" | "preparing_workspace" | "generating" | "running" | "verifying"
+    )
+}
+
+fn drain_valid_utf8(bytes: &[u8]) -> (String, Vec<u8>) {
+    let mut out = String::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                out.push_str(valid);
+                return (out, Vec::new());
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    out.push_str(
+                        std::str::from_utf8(&rest[..valid_up_to]).expect("valid utf-8 prefix"),
+                    );
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        rest = &rest[valid_up_to + bad_len..];
+                    }
+                    None => {
+                        return (out, rest[valid_up_to..].to_vec());
+                    }
+                }
+            }
+        }
+    }
+    (out, Vec::new())
 }
 
 fn slice_tail_from(text: &str, byte_offset: usize) -> &str {
@@ -673,13 +756,13 @@ pub fn handle_approve(ctx: &CliContext, args: &ApproveArgs) -> Result<()> {
     let client = ctx.client()?;
     let interactive = is_interactive_tty(ctx);
 
-    let (revision, digest) = match resolve_explicit_rev_and_digest(
+    let (target_id, revision, digest) = match resolve_explicit_rev_and_digest(
         args.revision,
         args.digest.as_deref(),
         interactive,
         "approve",
     )? {
-        Some((r, d)) => (r, d.to_string()),
+        Some((r, d)) => (args.task.clone(), r, d.to_string()),
         None => {
             let detail = client.detail(&args.task, None)?;
             println!(
@@ -699,18 +782,18 @@ pub fn handle_approve(ctx: &CliContext, args: &ApproveArgs) -> Result<()> {
                 short_id(&detail.id),
                 detail.revision
             ))?;
-            (detail.revision, detail.assignment_digest)
+            (detail.id, detail.revision, detail.assignment_digest)
         }
     };
 
-    let detail = client.approve(&args.task, revision, &digest, &actor)?;
+    let detail = client.approve(&target_id, revision, &digest, &actor)?;
     ctx.printer.print_detail(&detail)
 }
 
 pub fn handle_run(ctx: &CliContext, args: &RunArgs) -> Result<()> {
     let client = ctx.client()?;
-    let revision = match args.revision {
-        Some(rev) => rev,
+    let (target_id, revision) = match args.revision {
+        Some(rev) => (args.task.clone(), rev),
         None => {
             if !is_interactive_tty(ctx) {
                 return Err(ExitError::new(
@@ -720,65 +803,67 @@ pub fn handle_run(ctx: &CliContext, args: &RunArgs) -> Result<()> {
                 .into());
             }
             let detail = client.detail(&args.task, None)?;
-            detail.revision
+            (detail.id, detail.revision)
         }
     };
     let stop_flag = Arc::new(AtomicBool::new(false));
     let progress_thread = if !ctx.json && std::io::stderr().is_terminal() {
-        ctx.client().ok().map(|poll_client| {
-            let stop = Arc::clone(&stop_flag);
-            let task_id = args.task.clone();
-            let prefix = ctx.invoked_name.clone();
-            std::thread::spawn(move || {
-                let mut last_status: Option<String> = None;
-                let mut seen: HashMap<String, usize> = HashMap::new();
-                while !stop.load(Ordering::Relaxed) {
-                    if let Ok(detail) = poll_client.detail(&task_id, Some(4096)) {
-                        if last_status.as_deref() != Some(detail.status.as_str()) {
-                            let _ = writeln!(
-                                std::io::stderr(),
-                                "[{prefix}] {} status: {}",
-                                short_id(&detail.id),
-                                detail.status
-                            );
-                            last_status = Some(detail.status.clone());
-                        }
-                        if let Some(attempt) = detail.attempts.last() {
-                            for preview in attempt
-                                .previews
-                                .iter()
-                                .filter(|p| p.label.starts_with("live "))
-                            {
-                                let prev = seen.get(&preview.label).copied().unwrap_or(0);
-                                if preview.text.len() > prev {
-                                    let delta = slice_tail_from(&preview.text, prev);
-                                    for line in delta.lines() {
-                                        let _ = writeln!(
-                                            std::io::stderr(),
-                                            "[{}] {}",
-                                            preview.label,
-                                            line
-                                        );
+        ctx.client_with_timeout(Duration::from_millis(1200))
+            .ok()
+            .map(|poll_client| {
+                let stop = Arc::clone(&stop_flag);
+                let poll_task_id = target_id.clone();
+                let prefix = ctx.invoked_name.clone();
+                std::thread::spawn(move || {
+                    let mut last_status: Option<String> = None;
+                    let mut seen: HashMap<String, usize> = HashMap::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        if let Ok(detail) = poll_client.detail(&poll_task_id, Some(4096)) {
+                            if last_status.as_deref() != Some(detail.status.as_str()) {
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "[{prefix}] {} status: {}",
+                                    short_id(&detail.id),
+                                    detail.status
+                                );
+                                last_status = Some(detail.status.clone());
+                            }
+                            if let Some(attempt) = detail.attempts.last() {
+                                for preview in attempt
+                                    .previews
+                                    .iter()
+                                    .filter(|p| p.label.starts_with("live "))
+                                {
+                                    let prev = seen.get(&preview.label).copied().unwrap_or(0);
+                                    if preview.text.len() > prev {
+                                        let delta = slice_tail_from(&preview.text, prev);
+                                        for line in delta.lines() {
+                                            let _ = writeln!(
+                                                std::io::stderr(),
+                                                "[{}] {}",
+                                                preview.label,
+                                                line
+                                            );
+                                        }
+                                        seen.insert(preview.label.clone(), preview.text.len());
                                     }
-                                    seen.insert(preview.label.clone(), preview.text.len());
                                 }
                             }
                         }
-                    }
-                    for _ in 0..10 {
-                        if stop.load(Ordering::Relaxed) {
-                            break;
+                        for _ in 0..10 {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
                         }
-                        std::thread::sleep(Duration::from_millis(50));
                     }
-                }
+                })
             })
-        })
     } else {
         None
     };
 
-    let outcome_res = client.run(&args.task, revision);
+    let outcome_res = client.run(&target_id, revision);
     stop_flag.store(true, Ordering::Relaxed);
     if let Some(handle) = progress_thread {
         let _ = handle.join();
@@ -808,13 +893,13 @@ pub fn handle_review(ctx: &CliContext, args: &ReviewArgs) -> Result<()> {
     let client = ctx.client()?;
     let interactive = is_interactive_tty(ctx);
 
-    let (revision, digest) = match resolve_explicit_rev_and_digest(
+    let (target_id, revision, digest) = match resolve_explicit_rev_and_digest(
         args.revision,
         args.digest.as_deref(),
         interactive,
         "review",
     )? {
-        Some((r, d)) => (r, d.to_string()),
+        Some((r, d)) => (args.task.clone(), r, d.to_string()),
         None => {
             let detail = client.detail(&args.task, Some(4096))?;
             let evidence = detail.evidence_digest.clone().ok_or_else(|| {
@@ -838,12 +923,12 @@ pub fn handle_review(ctx: &CliContext, args: &ReviewArgs) -> Result<()> {
                 detail.revision,
                 short_id(&evidence)
             ))?;
-            (detail.revision, evidence)
+            (detail.id, detail.revision, evidence)
         }
     };
 
     let detail = client.review_with_comments(
-        &args.task,
+        &target_id,
         revision,
         &digest,
         &actor,
@@ -857,8 +942,8 @@ pub fn handle_retry(ctx: &CliContext, args: &RetryArgs) -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let actor = ctx.resolve_actor(&cwd)?;
     let client = ctx.client()?;
-    let revision = match args.revision {
-        Some(rev) => rev,
+    let (target_id, revision) = match args.revision {
+        Some(rev) => (args.task.clone(), rev),
         None => {
             if !is_interactive_tty(ctx) {
                 return Err(ExitError::new(
@@ -867,11 +952,12 @@ pub fn handle_retry(ctx: &CliContext, args: &RetryArgs) -> Result<()> {
                 )
                 .into());
             }
-            client.detail(&args.task, None)?.revision
+            let detail = client.detail(&args.task, None)?;
+            (detail.id, detail.revision)
         }
     };
     let retried = client.retry(
-        &args.task,
+        &target_id,
         revision,
         &actor,
         args.reset,
@@ -880,7 +966,16 @@ pub fn handle_retry(ctx: &CliContext, args: &RetryArgs) -> Result<()> {
         args.guidance.clone(),
     )?;
     if args.run {
-        let outcome = client.run(&retried.id, retried.revision)?;
+        let outcome = match client.run(&retried.id, retried.revision) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                eprintln!(
+                    "[{}] retried {} at revision {}, but immediate run failed:",
+                    ctx.invoked_name, retried.id, retried.revision
+                );
+                return Err(err);
+            }
+        };
         ctx.printer.print_detail(&outcome.detail)?;
         if !outcome.succeeded {
             return Err(ExitError::new(
@@ -898,8 +993,8 @@ pub fn handle_retry(ctx: &CliContext, args: &RetryArgs) -> Result<()> {
 pub fn handle_cancel(ctx: &CliContext, args: &CancelArgs) -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let client = ctx.client()?;
-    let revision = match args.revision {
-        Some(rev) => rev,
+    let (target_id, revision) = match args.revision {
+        Some(rev) => (args.task.clone(), rev),
         None => {
             if !is_interactive_tty(ctx) {
                 return Err(ExitError::new(
@@ -915,21 +1010,21 @@ pub fn handle_cancel(ctx: &CliContext, args: &CancelArgs) -> Result<()> {
                 detail.status,
                 detail.revision
             ))?;
-            detail.revision
+            (detail.id, detail.revision)
         }
     };
     let by = match &ctx.by {
         Some(b) => Some(b.clone()),
         None => ctx.resolve_actor(&cwd).ok(),
     };
-    let detail = client.cancel(&args.task, revision, by.as_deref())?;
+    let detail = client.cancel(&target_id, revision, by.as_deref())?;
     ctx.printer.print_detail(&detail)
 }
 
 pub fn handle_reconcile(ctx: &CliContext, args: &ReconcileArgs) -> Result<()> {
     let client = ctx.client()?;
-    let revision = match args.revision {
-        Some(rev) => rev,
+    let (target_id, revision) = match args.revision {
+        Some(rev) => (args.task.clone(), rev),
         None => {
             if !is_interactive_tty(ctx) {
                 return Err(ExitError::new(
@@ -944,10 +1039,10 @@ pub fn handle_reconcile(ctx: &CliContext, args: &ReconcileArgs) -> Result<()> {
                 short_id(&detail.id),
                 detail.revision
             ))?;
-            detail.revision
+            (detail.id, detail.revision)
         }
     };
-    let detail = client.reconcile(&args.task, revision)?;
+    let detail = client.reconcile(&target_id, revision)?;
     ctx.printer.print_detail(&detail)
 }
 
@@ -975,13 +1070,13 @@ pub fn handle_apply(ctx: &CliContext, args: &ApplyArgs) -> Result<()> {
             digest,
         }) => {
             let actor = ctx.resolve_actor(&cwd)?;
-            let (rev, dig) = match resolve_explicit_rev_and_digest(
+            let (target_id, rev, dig) = match resolve_explicit_rev_and_digest(
                 *revision,
                 digest.as_deref(),
                 is_interactive_tty(ctx),
                 "apply rollback",
             )? {
-                Some((r, d)) => (r, d.to_string()),
+                Some((r, d)) => (task.clone(), r, d.to_string()),
                 None => {
                     let detail = client.detail(task, None)?;
                     let record = detail.integration.as_ref().ok_or_else(|| {
@@ -996,10 +1091,10 @@ pub fn handle_apply(ctx: &CliContext, args: &ApplyArgs) -> Result<()> {
                         record.revision,
                         short_id(&record.plan_digest)
                     ))?;
-                    (record.revision, record.plan_digest.clone())
+                    (detail.id, record.revision, record.plan_digest.clone())
                 }
             };
-            let d = client.integrate(task, rev, &dig, &actor, true)?;
+            let d = client.integrate(&target_id, rev, &dig, &actor, true)?;
             ctx.printer.print_detail(&d)?;
             ensure!(
                 d.integration
@@ -1016,25 +1111,25 @@ pub fn handle_apply(ctx: &CliContext, args: &ApplyArgs) -> Result<()> {
                 .ok_or_else(|| ExitError::new(ExitCode::Usage, "missing <TASK> for apply"))?;
             let actor = ctx.resolve_actor(&cwd)?;
             let interactive = is_interactive_tty(ctx);
-            let (rev, dig) = match resolve_explicit_rev_and_digest(
+            let requested_target = if args.worktree {
+                crate::integration::IntegrationTarget::Worktree
+            } else {
+                crate::integration::IntegrationTarget::Checkout
+            };
+            let (target_id, rev, dig) = match resolve_explicit_rev_and_digest(
                 args.revision,
                 args.digest.as_deref(),
                 interactive,
                 "apply",
             )? {
-                Some((r, d)) => (r, d.to_string()),
+                Some((r, d)) => (task.to_string(), r, d.to_string()),
                 None => {
                     let detail = client.detail(task, None)?;
                     let prepared_detail = match &detail.integration {
-                        Some(rec) if rec.status == "prepared" => detail,
-                        _ => {
-                            let target = if args.worktree {
-                                crate::integration::IntegrationTarget::Worktree
-                            } else {
-                                crate::integration::IntegrationTarget::Checkout
-                            };
-                            client.prepare_integration(task, &actor, target)?
+                        Some(rec) if rec.status == "prepared" && rec.target == requested_target => {
+                            detail
                         }
+                        _ => client.prepare_integration(&detail.id, &actor, requested_target)?,
                     };
                     let rec = prepared_detail.integration.as_ref().ok_or_else(|| {
                         ExitError::new(
@@ -1058,10 +1153,10 @@ pub fn handle_apply(ctx: &CliContext, args: &ApplyArgs) -> Result<()> {
                         short_id(&prepared_detail.id),
                         rec.revision
                     ))?;
-                    (rec.revision, rec.plan_digest.clone())
+                    (prepared_detail.id, rec.revision, rec.plan_digest.clone())
                 }
             };
-            let d = client.integrate(task, rev, &dig, &actor, false)?;
+            let d = client.integrate(&target_id, rev, &dig, &actor, false)?;
             ctx.printer.print_detail(&d)?;
             ensure!(
                 d.integration
@@ -1085,8 +1180,8 @@ pub fn handle_deliver(ctx: &CliContext, args: &DeliverArgs) -> Result<()> {
             message_file,
         } => {
             let actor = ctx.resolve_actor(&cwd)?;
-            let ev_digest = match digest.as_deref() {
-                Some(d) => d.to_string(),
+            let (target_id, ev_digest) = match digest.as_deref() {
+                Some(d) => (task.clone(), d.to_string()),
                 None => {
                     if !is_interactive_tty(ctx) {
                         return Err(ExitError::new(
@@ -1116,14 +1211,14 @@ pub fn handle_deliver(ctx: &CliContext, args: &DeliverArgs) -> Result<()> {
                         short_id(&detail.id),
                         short_id(&ev)
                     ))?;
-                    ev
+                    (detail.id, ev)
                 }
             };
             let mut ctx = ctx.clone();
             ctx.by = Some(actor);
             helpers::run_deliver_commit(
                 &ctx,
-                task,
+                &target_id,
                 &ev_digest,
                 branch.as_deref(),
                 message_file.as_ref(),
@@ -1373,19 +1468,32 @@ pub fn collect_doctor_report(ctx: &CliContext, cwd: &Path) -> DoctorReport {
         (Vec::new(), Vec::new())
     };
 
-    let provider_report =
-        crate::provider_status::probe_all_providers_with_options(&ctx.state, None, false);
-    let providers = provider_report
-        .providers
+    let cli_candidates = [
+        ("ollama", "Ollama", "ollama", "--version"),
+        ("grok", "Grok CLI", "grok", "--version"),
+        ("cursor", "Cursor Agent", "cursor-agent", "--version"),
+        ("codex", "OpenAI Codex CLI", "codex", "--version"),
+        ("agy", "Antigravity CLI", "agy", "--version"),
+        ("claude", "Claude Code CLI", "claude", "--version"),
+    ];
+    let providers = cli_candidates
         .into_iter()
-        .map(|p| DoctorProviderInfo {
-            id: p.id,
-            name: p.name,
-            available: p.available,
-            authenticated: p.authenticated,
-            dispatchable: p.dispatchable,
-            version: p.version,
-            details: p.details,
+        .map(|(id, name, bin, arg)| {
+            let (available, version) = probe_command_version(bin, arg);
+            let details = if available {
+                format!("{bin} executable found on PATH (auth state not inspected)")
+            } else {
+                format!("{bin} not found on PATH")
+            };
+            DoctorProviderInfo {
+                id: id.into(),
+                name: name.into(),
+                available,
+                authenticated: false,
+                dispatchable: available,
+                version,
+                details,
+            }
         })
         .collect();
 
@@ -1533,10 +1641,9 @@ pub fn handle_doctor(ctx: &CliContext) -> Result<()> {
             &info_tag
         };
         println!(
-            "  {tag} {:8} available={:<5} auth={:<5} {}",
+            "  {tag} {:8} available={:<5} {}",
             p.id,
             p.available,
-            p.authenticated,
             p.version.as_deref().unwrap_or(&p.details)
         );
     }
@@ -1615,6 +1722,14 @@ mod tests {
                 truncated: false,
                 text: "ok".into(),
             },
+            Preview {
+                label: "live verify stdout".into(),
+                path: "lv_out.part".into(),
+                shown_bytes: 4,
+                total_bytes: 4,
+                truncated: false,
+                text: "lv".into(),
+            },
         ];
 
         assert_eq!(
@@ -1636,9 +1751,24 @@ mod tests {
                 .iter()
                 .map(|p| p.label.as_str())
                 .collect::<Vec<_>>(),
-            vec!["verifier stdout"]
+            vec!["verifier stdout", "live verify stdout"]
         );
-        assert_eq!(filter_previews_for_stream(&previews, "all").len(), 3);
+        assert_eq!(filter_previews_for_stream(&previews, "all").len(), 4);
+    }
+
+    #[test]
+    fn drain_valid_utf8_preserves_incomplete_multibyte_sequences() {
+        let mut pending = vec![b'a', 0xC3];
+        let (first, rest) = drain_valid_utf8(&pending);
+        assert_eq!(first, "a");
+        assert_eq!(rest, vec![0xC3]);
+
+        pending = rest;
+        pending.push(0xA9);
+        pending.push(b'b');
+        let (second, rest2) = drain_valid_utf8(&pending);
+        assert_eq!(second, "éb");
+        assert!(rest2.is_empty());
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! Grouped management subcommands (`task`, `profile`, `preset`, `agentlet`, `race`, `lease`,
 //! `policy`, `grant`, `spark`, `session`, `inference`, `host`, and hidden `store`).
 
-use crate::cli::helpers::{self, CliContext, OrchestrateAction, StoreAction, parse_review_comment};
+use crate::cli::helpers::{self, CliContext, OrchestrateAction, StoreAction};
 use crate::service::ClearScope;
-use crate::store::{FakeOutcome, ReviewComment};
+use crate::store::FakeOutcome;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
@@ -1045,7 +1045,7 @@ pub enum StoreCmd {
         #[arg(long)]
         accept: bool,
     },
-    // Allow accessing orchestrate/review-with-comments helpers if needed in tests.
+    // Allow accessing orchestrate/review helpers if needed in tests.
     #[command(hide = true)]
     OrchestrateReview {
         task: String,
@@ -1055,8 +1055,6 @@ pub enum StoreCmd {
         digest: String,
         #[arg(long)]
         accept: bool,
-        #[arg(long = "comment", value_parser = parse_review_comment)]
-        _comments: Vec<ReviewComment>,
     },
 }
 
@@ -1206,7 +1204,6 @@ pub fn handle_store(ctx: &CliContext, args: &StoreArgs) -> Result<()> {
             revision,
             digest,
             accept,
-            ..
         } => helpers::run_orchestrate(
             ctx,
             OrchestrateAction::Review {

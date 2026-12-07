@@ -1,9 +1,9 @@
 //! CLI configuration (`cli.toml`), operator identity resolution, and CWD repository matching (ADR 0019).
 
 use crate::{
-    agent_preset::{AgentPreset, AgentPresets},
+    agent_preset::AgentPreset,
     repository::{Repository, canonical, discover_checkout_root, git_output},
-    workflow::{Profile, Workflows},
+    workflow::Profile,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
@@ -517,17 +517,50 @@ fn canonical_or_raw(path: &Path) -> PathBuf {
     canonical(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn read_records_readonly<T: serde::de::DeserializeOwned>(
+    db_path: &Path,
+    table: &str,
+) -> Result<Vec<T>> {
+    use rusqlite::{Connection, OpenFlags};
+    if !db_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let sql = format!("SELECT record FROM {table}");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let json: String = row.get(0)?;
+        if let Ok(parsed) = serde_json::from_str::<T>(&json) {
+            out.push(parsed);
+        }
+    }
+    Ok(out)
+}
+
 /// Match registered workflow profiles against the Git checkout in `cwd`.
-/// Returns `ProfileMatch::None` without creating a database if `state.sqlite` does not yet exist.
+/// Strictly read-only: never creates or alters tables in `state.sqlite`.
 pub fn match_profiles_for_cwd(state_dir: &Path, cwd: &Path) -> Result<ProfileMatch> {
-    if !state_dir.join(STATE_SQLITE_FILE).is_file() {
+    let db_path = state_dir.join(STATE_SQLITE_FILE);
+    if !db_path.is_file() {
         return Ok(ProfileMatch::None);
     }
     let Some(ctx) = detect_repo_context(cwd)? else {
         return Ok(ProfileMatch::None);
     };
-    let workflows = Workflows::open(state_dir)?;
-    let profiles = workflows.profiles()?;
+    let profiles: Vec<Profile> = read_records_readonly(&db_path, "workflow_profiles")?;
 
     let mut matches: Vec<Profile> = profiles
         .iter()
@@ -553,17 +586,17 @@ pub fn match_profiles_for_cwd(state_dir: &Path, cwd: &Path) -> Result<ProfileMat
 }
 
 /// Match registered agent presets against the Git checkout in `cwd`.
-/// Returns an empty list without creating a database if `state.sqlite` does not yet exist.
+/// Strictly read-only: never creates or alters tables in `state.sqlite`.
 pub fn match_presets_for_cwd(state_dir: &Path, cwd: &Path) -> Result<Vec<AgentPreset>> {
-    if !state_dir.join(STATE_SQLITE_FILE).is_file() {
+    let db_path = state_dir.join(STATE_SQLITE_FILE);
+    if !db_path.is_file() {
         return Ok(Vec::new());
     }
     let Some(ctx) = detect_repo_context(cwd)? else {
         return Ok(Vec::new());
     };
-    let presets = AgentPresets::open(state_dir)?;
+    let presets: Vec<AgentPreset> = read_records_readonly(&db_path, "agent_presets")?;
     let mut matches: Vec<AgentPreset> = presets
-        .list()?
         .into_iter()
         .filter(|p| canonical_or_raw(&p.repository) == ctx.checkout)
         .collect();
@@ -575,9 +608,10 @@ pub fn match_presets_for_cwd(state_dir: &Path, cwd: &Path) -> Result<Vec<AgentPr
 mod tests {
     use super::*;
     use crate::{
+        agent_preset::AgentPresets,
         agents::{AgentBackend, LocalAgentPolicy},
         repository::git,
-        workflow::builtin_router_config,
+        workflow::{Workflows, builtin_router_config},
     };
 
     fn init_repo(dir: &Path, remote_url: Option<&str>) {
@@ -754,12 +788,41 @@ token_env = "CF_STAGING_TOKEN"
         fs::create_dir_all(&non_git).unwrap();
         assert!(detect_repo_context(&non_git).unwrap().is_none());
 
-        // Must not create state.sqlite on read-only match when state is uninitialized.
+        // Must not create state.sqlite or tables on read-only match when state is uninitialized
+        // or when an existing DB lacks workflow/preset tables.
         assert!(matches!(
             match_profiles_for_cwd(&state_dir, &sub1).unwrap(),
             ProfileMatch::None
         ));
         assert!(!state_dir.join(STATE_SQLITE_FILE).exists());
+
+        let minimal_db = state_dir.join(STATE_SQLITE_FILE);
+        {
+            let conn = rusqlite::Connection::open(&minimal_db).unwrap();
+            conn.execute_batch("CREATE TABLE unrelated(id INTEGER PRIMARY KEY);")
+                .unwrap();
+        }
+        assert!(matches!(
+            match_profiles_for_cwd(&state_dir, &sub1).unwrap(),
+            ProfileMatch::None
+        ));
+        assert!(match_presets_for_cwd(&state_dir, &sub1).unwrap().is_empty());
+        {
+            let conn = rusqlite::Connection::open_with_flags(
+                &minimal_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('workflow_profiles', 'agent_presets')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "read-only match must not create missing tables");
+        }
+        fs::remove_file(&minimal_db).unwrap();
 
         let exe = std::env::current_exe().unwrap();
         let backend = AgentBackend::Local(
@@ -775,7 +838,7 @@ token_env = "CF_STAGING_TOKEN"
             .unwrap()
             .create(
                 "worker-a",
-                repo1.clone(),
+                crate::repository::canonical(&repo1).unwrap(),
                 backend.clone(),
                 vec!["app.txt".into()],
                 vec!["README.md".into()],

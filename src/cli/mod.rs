@@ -46,10 +46,17 @@ pub struct Cli {
     #[arg(long, value_name = "URL", global = true)]
     pub url: Option<String>,
     /// Named remote forge profile from `cli.toml` (never falls back locally).
-    #[arg(long, value_name = "PROFILE", global = true)]
+    /// Pass before the subcommand so `deliver push --remote <git-remote>` stays unambiguous.
+    #[arg(
+        long = "remote",
+        alias = "forge-remote",
+        id = "forge_remote",
+        value_name = "PROFILE",
+        conflicts_with = "local"
+    )]
     pub remote: Option<String>,
     /// Force direct local state access even when a local `clatterforge serve` instance is running.
-    #[arg(long, global = true, conflicts_with_all = ["url", "remote"])]
+    #[arg(long, global = true, conflicts_with = "url")]
     pub local: bool,
     /// Operator identity recorded on approvals, reviews, cancellations, applications, and deliveries.
     #[arg(long, value_name = "ACTOR", global = true)]
@@ -279,13 +286,17 @@ fn configure_logging(cli: &Cli, state: &Path) -> Result<()> {
         Some(raw) => LogLevel::parse(raw)?,
         None => LogLevel::from_env(default_level),
     };
-    let file = cli
-        .log_file
-        .clone()
-        .or_else(|| std::env::var_os("CLATTERFORGE_LOG_FILE").map(PathBuf::from))
-        .or_else(|| {
-            is_server_command(&cli.command).then(|| state.join("logs").join("clatterforge.jsonl"))
-        });
+    let file = if matches!(cli.command, Commands::Doctor) {
+        None
+    } else {
+        cli.log_file
+            .clone()
+            .or_else(|| std::env::var_os("CLATTERFORGE_LOG_FILE").map(PathBuf::from))
+            .or_else(|| {
+                is_server_command(&cli.command)
+                    .then(|| state.join("logs").join("clatterforge.jsonl"))
+            })
+    };
     logging::init(LogConfig {
         level,
         file,
@@ -305,7 +316,40 @@ fn run() -> Result<()> {
     let invoked = invoked_command_name();
     let matches = build_command(&invoked).get_matches();
     let cli = Cli::from_arg_matches(&matches)?;
+
+    match &cli.command {
+        Commands::LocalAgentWorker { args } => {
+            std::process::exit(crate::agents::run_local_agent_worker(args)?)
+        }
+        Commands::AppcontainerExec { spec, command } => {
+            let spec: crate::appcontainer::LaunchSpec =
+                serde_json::from_str(spec).context("invalid AppContainer launch spec")?;
+            std::process::exit(crate::appcontainer::run(&spec, command)?)
+        }
+        Commands::FixtureWorker {
+            spec,
+            token,
+            verify,
+        } => std::process::exit(crate::fixture::run(spec, token, *verify)?),
+        Commands::FixtureDescendant { spec, token } => {
+            return crate::fixture::descendant(spec, token);
+        }
+        Commands::ProviderLauncher { spec, token } => {
+            std::process::exit(crate::launcher::run(spec, token)?)
+        }
+        _ => {}
+    }
+
     let state_resolution = resolve_state(cli.state.as_deref());
+    if state_resolution.source == crate::runner::StateSource::FallbackCwd
+        && !matches!(cli.command, Commands::Doctor | Commands::Completions(_))
+    {
+        return Err(ExitError::new(
+            crate::cli::transport::ExitCode::Usage,
+            "no per-user data directory is available in this environment; pass --state <DIR> or set CLATTERFORGE_STATE",
+        )
+        .into());
+    }
     let state = state_resolution.path;
     configure_logging(&cli, &state)?;
 
@@ -326,23 +370,11 @@ fn run() -> Result<()> {
     };
 
     match &cli.command {
-        Commands::LocalAgentWorker { args } => {
-            std::process::exit(crate::agents::run_local_agent_worker(args)?)
-        }
-        Commands::AppcontainerExec { spec, command } => {
-            let spec: crate::appcontainer::LaunchSpec =
-                serde_json::from_str(spec).context("invalid AppContainer launch spec")?;
-            std::process::exit(crate::appcontainer::run(&spec, command)?)
-        }
-        Commands::FixtureWorker {
-            spec,
-            token,
-            verify,
-        } => std::process::exit(crate::fixture::run(spec, token, *verify)?),
-        Commands::FixtureDescendant { spec, token } => crate::fixture::descendant(spec, token),
-        Commands::ProviderLauncher { spec, token } => {
-            std::process::exit(crate::launcher::run(spec, token)?)
-        }
+        Commands::LocalAgentWorker { .. }
+        | Commands::AppcontainerExec { .. }
+        | Commands::FixtureWorker { .. }
+        | Commands::FixtureDescendant { .. }
+        | Commands::ProviderLauncher { .. } => unreachable!(),
         Commands::Serve {
             bind,
             port,
@@ -381,7 +413,12 @@ fn run() -> Result<()> {
         Commands::Status(args) => daily::handle_status(&ctx, args),
         Commands::Show(args) => daily::handle_show(&ctx, args),
         Commands::Diff(args) => daily::handle_diff(&ctx, args),
-        Commands::Logs(args) => daily::handle_logs(&ctx, args),
+        Commands::Logs(args) => {
+            if args.task.is_none() {
+                ctx.ensure_local("logs")?;
+            }
+            daily::handle_logs(&ctx, args)
+        }
         Commands::Approve(args) => daily::handle_approve(&ctx, args),
         Commands::Run(args) => daily::handle_run(&ctx, args),
         Commands::Review(args) => daily::handle_review(&ctx, args),
@@ -538,9 +575,41 @@ mod tests {
                     .is_ok()
             );
             assert!(
-                cmd.try_get_matches_from(["clforge", "stop", "--reason", "halt"])
+                cmd.clone()
+                    .try_get_matches_from(["clforge", "stop", "--reason", "halt"])
                     .is_ok()
             );
+
+            // `deliver push --remote` must bind to Git remote without setting Cli.remote.
+            let default_push = cmd
+                .clone()
+                .try_get_matches_from(["clforge", "deliver", "push", "t1"])
+                .unwrap();
+            let parsed_default = Cli::from_arg_matches(&default_push).unwrap();
+            assert!(parsed_default.remote.is_none());
+
+            let explicit_push = cmd
+                .clone()
+                .try_get_matches_from(["clforge", "deliver", "push", "t1", "--remote", "upstream"])
+                .unwrap();
+            let parsed_push = Cli::from_arg_matches(&explicit_push).unwrap();
+            assert!(parsed_push.remote.is_none());
+            if let Commands::Deliver(d) = parsed_push.command {
+                if let daily::DeliverCmd::Push { remote, .. } = d.command {
+                    assert_eq!(remote, "upstream");
+                } else {
+                    panic!("expected DeliverCmd::Push");
+                }
+            } else {
+                panic!("expected Commands::Deliver");
+            }
+
+            let forge_remote = cmd
+                .clone()
+                .try_get_matches_from(["clforge", "--remote", "lab", "status"])
+                .unwrap();
+            let parsed_forge = Cli::from_arg_matches(&forge_remote).unwrap();
+            assert_eq!(parsed_forge.remote.as_deref(), Some("lab"));
         });
     }
 }

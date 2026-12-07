@@ -114,7 +114,7 @@ pub fn discover_checkout_root(start: &Path) -> Result<Option<PathBuf>> {
     }
     let raw = String::from_utf8(output.stdout.bytes)
         .context("Git checkout root must be valid UTF-8")?
-        .trim()
+        .trim_end_matches(['\r', '\n'])
         .to_owned();
     if raw.is_empty() {
         return Ok(None);

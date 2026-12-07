@@ -195,7 +195,7 @@ pub enum LegacyCommands {
     #[command(name = "deliver-push", hide = true)]
     DeliverPush {
         task: String,
-        #[arg(long, default_value = "origin")]
+        #[arg(long = "remote", id = "legacy_git_remote", default_value = "origin")]
         remote: String,
     },
     #[command(name = "deliver-pr", hide = true)]
@@ -800,6 +800,30 @@ pub enum LegacyCommands {
 }
 
 pub fn handle(ctx: &CliContext, cmd: &LegacyCommands) -> Result<()> {
+    match cmd {
+        LegacyCommands::Board
+        | LegacyCommands::BoardShow { .. }
+        | LegacyCommands::BoardApprove { .. }
+        | LegacyCommands::BoardRun { .. }
+        | LegacyCommands::BoardCancel { .. }
+        | LegacyCommands::BoardReconcile { .. }
+        | LegacyCommands::BoardReview { .. }
+        | LegacyCommands::BoardRetry { .. }
+        | LegacyCommands::BoardDepend { .. }
+        | LegacyCommands::BoardLeases
+        | LegacyCommands::BoardLeasesAcknowledge { .. }
+        | LegacyCommands::BoardDelete { .. }
+        | LegacyCommands::BoardClear { .. }
+        | LegacyCommands::IntegrationPrepare { .. }
+        | LegacyCommands::IntegrationShow { .. }
+        | LegacyCommands::IntegrationApply { .. }
+        | LegacyCommands::IntegrationRollback { .. }
+        | LegacyCommands::GlobalStop { .. }
+        | LegacyCommands::GlobalStopStatus
+        | LegacyCommands::GlobalResume { .. }
+        | LegacyCommands::Capabilities => {}
+        _ => ctx.ensure_local("legacy")?,
+    }
     match cmd {
         LegacyCommands::AgentletImport { definition } => {
             helpers::run_agentlet_import(ctx, definition)

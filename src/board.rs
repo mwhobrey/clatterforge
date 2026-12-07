@@ -28,6 +28,10 @@ pub struct AttemptDetail {
     pub started_at: Option<u64>,
     pub ended_at: Option<u64>,
     pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_outcome: Option<String>,
     pub error: Option<String>,
     #[serde(default)]
     pub previews: Vec<Preview>,
@@ -235,6 +239,15 @@ pub fn fake_detail(task: &store::Task, evidence_digest: Option<String>) -> Resul
                 started_at: Some(a.started_at),
                 ended_at: a.ended_at,
                 outcome: a.receipt.as_ref().map(|r| r.result.clone()),
+                execution_outcome: a
+                    .process_receipt
+                    .as_ref()
+                    .map(|r| r.outcome.clone())
+                    .or_else(|| {
+                        (!a.execution.is_empty() && a.execution != "not_started")
+                            .then(|| a.execution.clone())
+                    }),
+                verification_outcome: a.receipt.as_ref().map(|r| r.result.clone()),
                 error: a.error.clone(),
                 previews: Vec::new(),
             })
@@ -289,6 +302,14 @@ pub fn orchestrate_detail(
                 started_at: None,
                 ended_at: None,
                 outcome: r.verification.as_ref().map(|v| v.outcome.clone()),
+                execution_outcome: if r.failure_stage.is_some() {
+                    Some("failed".into())
+                } else if r.patch.is_some() || r.response.is_some() {
+                    Some("passed".into())
+                } else {
+                    None
+                },
+                verification_outcome: r.verification.as_ref().map(|v| v.outcome.clone()),
                 error: None,
                 previews: Vec::new(),
             })
@@ -384,6 +405,8 @@ pub fn agent_detail(task: &agents::AgentTask, evidence_digest: Option<String>) -
                     .or(prev.execution.as_ref())
                     .map(|r| r.ended_at),
                 outcome: prev_outcome,
+                execution_outcome: prev.execution.as_ref().map(|r| r.outcome.clone()),
+                verification_outcome: prev.verification.as_ref().map(|r| r.outcome.clone()),
                 error: prev.error.clone(),
                 previews: Vec::new(),
             }
@@ -404,6 +427,8 @@ pub fn agent_detail(task: &agents::AgentTask, evidence_digest: Option<String>) -
             started_at,
             ended_at,
             outcome,
+            execution_outcome: task.execution.as_ref().map(|r| r.outcome.clone()),
+            verification_outcome: task.verification.as_ref().map(|r| r.outcome.clone()),
             error: task.error.clone(),
             previews: Vec::new(),
         });
@@ -788,6 +813,8 @@ mod tests {
                 started_at: Some(100),
                 ended_at: Some(150),
                 outcome: Some("pass".into()),
+                execution_outcome: Some("passed".into()),
+                verification_outcome: Some("pass".into()),
                 error: None,
                 previews: vec![build_preview(
                     "diff",
@@ -872,6 +899,8 @@ mod tests {
                 started_at: Some(100),
                 ended_at: Some(150),
                 outcome: Some("pass".into()),
+                execution_outcome: None,
+                verification_outcome: None,
                 error: None,
                 previews: vec![],
             }],
