@@ -640,7 +640,8 @@ pub fn generate_completion_script(args: &CompletionsArgs, invoked_name: &str) ->
         validate_command_name(alias)?;
     }
 
-    let cmd = build_command(target);
+    let mut cmd = build_command(target);
+    cmd.build();
     let schema = collect_schema(&cmd);
     Ok(match args.shell {
         Shell::Bash => generate_bash(&schema, target, args.alias.as_deref()),
@@ -731,6 +732,51 @@ mod tests {
                         "PowerShell __global__ must not include root-only --remote"
                     );
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn root_value_flags_include_inferred_global_options_after_build() {
+        on_large_stack(|| {
+            let mut cmd = build_command("clforge");
+            cmd.build();
+            let schema = collect_schema(&cmd);
+            for expected in [
+                "--state",
+                "--url",
+                "--remote",
+                "--by",
+                "--log-level",
+                "--log-file",
+            ] {
+                assert!(
+                    schema.root_value_flags.iter().any(|f| f == expected),
+                    "root_value_flags missing {expected}: {:?}",
+                    schema.root_value_flags
+                );
+            }
+            for boolean_flag in ["--local", "--json", "--no-color"] {
+                assert!(
+                    !schema.root_value_flags.iter().any(|f| f == boolean_flag),
+                    "boolean flag {boolean_flag} must not appear in root_value_flags"
+                );
+            }
+
+            for shell in [Shell::Bash, Shell::Zsh, Shell::Powershell] {
+                let script = generate_completion_script(
+                    &CompletionsArgs {
+                        shell,
+                        command: Some("clforge".into()),
+                        alias: None,
+                    },
+                    "clforge",
+                )
+                .unwrap();
+                assert!(
+                    script.contains("--state"),
+                    "{shell:?} script must include --state in value-skip list"
+                );
             }
         });
     }
