@@ -543,9 +543,9 @@ fn read_records_readonly<T: serde::de::DeserializeOwned>(
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         let json: String = row.get(0)?;
-        if let Ok(parsed) = serde_json::from_str::<T>(&json) {
-            out.push(parsed);
-        }
+        let parsed = serde_json::from_str::<T>(&json)
+            .with_context(|| format!("decode {table} record in {}", db_path.display()))?;
+        out.push(parsed);
     }
     Ok(out)
 }
@@ -822,6 +822,18 @@ token_env = "CF_STAGING_TOKEN"
                 .unwrap();
             assert_eq!(count, 0, "read-only match must not create missing tables");
         }
+        {
+            let conn = rusqlite::Connection::open(&minimal_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE workflow_profiles(name TEXT PRIMARY KEY, record TEXT NOT NULL);
+                 INSERT INTO workflow_profiles(name, record) VALUES ('broken', '{not-json');",
+            )
+            .unwrap();
+        }
+        assert!(
+            match_profiles_for_cwd(&state_dir, &sub1).is_err(),
+            "corrupt workflow_profiles record must propagate error"
+        );
         fs::remove_file(&minimal_db).unwrap();
 
         let exe = std::env::current_exe().unwrap();

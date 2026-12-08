@@ -304,7 +304,7 @@ pub fn orchestrate_detail(
                 outcome: r.verification.as_ref().map(|v| v.outcome.clone()),
                 execution_outcome: if r.failure_stage.is_some() {
                     Some("failed".into())
-                } else if r.patch.is_some() || r.response.is_some() {
+                } else if r.patch.is_some() {
                     Some("passed".into())
                 } else {
                     None
