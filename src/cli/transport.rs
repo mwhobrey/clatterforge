@@ -156,7 +156,7 @@ impl ForgeClient {
             let healthy = runtime.block_on(async {
                 let Ok(resp) = client
                     .get(format!("{base}/health"))
-                    .timeout(Duration::from_millis(300))
+                    .timeout(Duration::from_millis(1500))
                     .send()
                     .await
                 else {
