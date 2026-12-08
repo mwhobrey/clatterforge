@@ -576,7 +576,8 @@ pub fn handle_logs(ctx: &CliContext, args: &LogsArgs) -> Result<()> {
                 for preview in filter_previews_for_stream(&attempt.previews, &stream) {
                     let key = (attempt.id.clone(), preview.label.clone());
                     let path = Path::new(&preview.path);
-                    if !preview.path.is_empty()
+                    if !client.is_http()
+                        && !preview.path.is_empty()
                         && path.is_file()
                         && let Ok(mut file) = std::fs::File::open(path)
                     {

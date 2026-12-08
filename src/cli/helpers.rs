@@ -1965,13 +1965,14 @@ pub fn classify_run_exit_code(detail: &crate::board::Detail) -> ExitCode {
         return ExitCode::Cancelled;
     }
     if let Some(last) = detail.attempts.last() {
-        if let Some(verif) = last.verification_outcome.as_deref()
-            && !matches!(verif, "pass" | "passed" | "ok" | "succeeded")
-        {
-            return ExitCode::VerificationFailed;
+        if let Some(verif) = last.verification_outcome.as_deref() {
+            return if matches!(verif, "pass" | "passed" | "ok" | "succeeded") {
+                ExitCode::WorkerFailed
+            } else {
+                ExitCode::VerificationFailed
+            };
         }
-        if last.execution_outcome.is_some()
-            && status == "failed"
+        if status == "failed"
             && last
                 .outcome
                 .as_deref()
@@ -1979,13 +1980,6 @@ pub fn classify_run_exit_code(detail: &crate::board::Detail) -> ExitCode {
         {
             return ExitCode::VerificationFailed;
         }
-    }
-    if detail
-        .task_error
-        .as_deref()
-        .is_some_and(|e| e.to_ascii_lowercase().contains("verif"))
-    {
-        return ExitCode::VerificationFailed;
     }
     ExitCode::WorkerFailed
 }
@@ -2427,4 +2421,75 @@ pub fn run_store(ctx: &CliContext, action: StoreAction<'_>) -> Result<()> {
         "attempt failed; inspect the recorded task and preserved workspace"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::{AttemptDetail, Detail};
+
+    fn detail_with(status: &str, verif: Option<&str>, task_error: Option<&str>) -> Detail {
+        Detail {
+            kind: "agent".into(),
+            id: "t1".into(),
+            revision: 2,
+            assignment_digest: "d".into(),
+            status: status.into(),
+            backend: "codex".into(),
+            objective: "o".into(),
+            repository: ".".into(),
+            branch: None,
+            workspace: ".".into(),
+            agent: "codex".into(),
+            allowed_scope: vec![],
+            budget: vec![],
+            approved_by: None,
+            approved_at: None,
+            attempts: vec![AttemptDetail {
+                id: "a1".into(),
+                started_at: Some(1),
+                ended_at: Some(2),
+                outcome: Some("needs_work".into()),
+                execution_outcome: Some("needs_work".into()),
+                verification_outcome: verif.map(str::to_string),
+                error: None,
+                previews: vec![],
+            }],
+            task_error: task_error.map(str::to_string),
+            reviewer: None,
+            accepted: None,
+            reviewed_at: None,
+            evidence_digest: None,
+            depends_on: vec![],
+            conflict: None,
+            workspace_warning: None,
+            progress: None,
+            routing: vec![],
+            workflow: None,
+            integration: None,
+            parent_workflow_id: None,
+        }
+    }
+
+    #[test]
+    fn classify_run_exit_code_never_treats_passing_verifier_as_exit_4() {
+        let worker_incomplete = detail_with(
+            "needs_work",
+            Some("succeeded"),
+            Some("independent verification succeeded; agentlet incomplete"),
+        );
+        assert_eq!(
+            classify_run_exit_code(&worker_incomplete),
+            ExitCode::WorkerFailed
+        );
+
+        let verif_failed = detail_with("needs_work", Some("failed"), None);
+        assert_eq!(
+            classify_run_exit_code(&verif_failed),
+            ExitCode::VerificationFailed
+        );
+
+        let cancelled = detail_with("cancelled", None, None);
+        assert_eq!(classify_run_exit_code(&cancelled), ExitCode::Cancelled);
+    }
 }

@@ -69,13 +69,14 @@ Mutating decisions (`approve`, `review`, `cancel`, `reconcile`, `apply`, `delive
 
 ## Hybrid transport
 
-Commands automatically share state with a running local forge (`clatterforge serve` or the desktop app) when `<state>/serve-token` exists and `http://127.0.0.1:<local_port>/health` succeeds, or fall back cleanly to direct local `state.sqlite` access otherwise:
+Commands choose between HTTP and local state using this precedence:
 
-- Default: auto-detect local `serve`, else direct local access
-- `--local`: force direct local state even when `serve` is running
-- `--url <URL>` or `--remote <PROFILE>` (passed before the subcommand so `deliver push --remote <git-remote>` stays unambiguous): strict HTTP mode — **fails closed** on auth failure (exit `6`) or unreachable host; never silently falls back to local state
+1. `--local`: force direct local `state.sqlite` access even when `serve` or `default_remote` is configured (required for local-only commands like `init` when `default_remote` is set).
+2. `--url <URL>` or `--remote <PROFILE>` (passed before the subcommand so `deliver push --remote <git-remote>` stays unambiguous): strict HTTP mode — **fails closed** on auth failure (exit `6`) or unreachable host; never silently falls back to local state.
+3. `default_remote` in `cli.toml`: strict HTTP mode targeting that `[remotes.<name>]` profile unless overridden by `--local`, `--url`, or `--remote`.
+4. Default (auto): connect to a running local forge (`clatterforge serve` or the desktop app) when `<state>/serve-token` exists and `http://127.0.0.1:<local_port>/health` reports the matching `state_id`; otherwise fall back cleanly to direct local `state.sqlite` access.
 
-Infrastructure subcommands without HTTP routes (`host`, `inference`, `policy`, `grant`, `session`, `agentlet`, `spark`, `deliver`, `race`, `store`, etc.) refuse `--url` / `--remote` explicitly. (`lease`, `stop`, `resume`, `status`, `show`, `diff`, `logs <TASK>`, `approve`, `run`, `review`, `retry`, `cancel`, `reconcile`, and `apply` work over HTTP too.)
+Infrastructure subcommands without HTTP routes (`host`, `inference`, `policy`, `grant`, `session`, `agentlet`, `spark`, `deliver`, `race`, `store`, etc.) refuse `--url`, `--remote`, and an active `default_remote` explicitly unless `--local` is supplied. (`lease`, `stop`, `resume`, `status`, `show`, `diff`, `logs <TASK>`, `approve`, `run`, `review`, `retry`, `cancel`, `reconcile`, and `apply` work over HTTP too.)
 
 ## Daily-driver workflow
 

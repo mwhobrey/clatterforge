@@ -136,11 +136,12 @@ fn spawn_serve(state: &Path, port: u16) -> ServerGuard {
         .args(["serve", "--port", &port.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut child = cmd.spawn().unwrap();
+    let child = cmd.spawn().unwrap();
+    let mut guard = ServerGuard { child };
     let deadline = Instant::now() + Duration::from_secs(15);
     let token_path = state.join("serve-token");
     loop {
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Ok(Some(status)) = guard.child.try_wait() {
             panic!("serve exited prematurely with {status}");
         }
         if token_path.is_file()
@@ -154,7 +155,7 @@ fn spawn_serve(state: &Path, port: u16) -> ServerGuard {
         assert!(Instant::now() < deadline, "serve did not start in time");
         std::thread::sleep(Duration::from_millis(50));
     }
-    ServerGuard { child }
+    guard
 }
 
 #[test]
