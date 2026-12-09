@@ -34,17 +34,38 @@ jobs:
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          release_json=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest")
+          tag=$(printf '%s' "$release_json" | jq -r .tag_name)
           version=${tag#v}
           case $version in
             ''|*[!0-9.]*) echo "unexpected latest release tag: '$tag'" >&2; exit 1 ;;
           esac
+          cli_url() {
+            asset=$1
+            if printf '%s' "$release_json" | jq -e --arg name "$asset" '.assets[]? | select(.name == $name)' >/dev/null; then
+              printf '%s/releases/download/v%s/%s' "$REPO_URL" "$version" "$asset"
+            else
+              printf '%s/releases/latest' "$REPO_URL"
+            fi
+          }
+          cli_win=$(cli_url "clatterforge-cli-${version}-x86_64-pc-windows-msvc.zip")
+          cli_mac_arm=$(cli_url "clatterforge-cli-${version}-aarch64-apple-darwin.tar.gz")
+          cli_mac_x64=$(cli_url "clatterforge-cli-${version}-x86_64-apple-darwin.tar.gz")
+          cli_linux=$(cli_url "clatterforge-cli-${version}-x86_64-unknown-linux-gnu.tar.gz")
           # Absolute address for link previews (Open Graph); GitHub Pages serves project sites here.
           owner=$(printf '%s' "${GITHUB_REPOSITORY%%/*}" | tr '[:upper:]' '[:lower:]')
           site_url="https://${owner}.github.io/${GITHUB_REPOSITORY#*/}/"
           mkdir _site
           cp -r site/. _site/
-          sed -i -e "s#{{REPO}}#${REPO_URL}#g" -e "s#{{VERSION}}#${version}#g" -e "s#{{SITE}}#${site_url}#g" _site/*.html
+          sed -i \
+            -e "s#{{REPO}}#${REPO_URL}#g" \
+            -e "s#{{VERSION}}#${version}#g" \
+            -e "s#{{SITE}}#${site_url}#g" \
+            -e "s#{{CLI_WIN_URL}}#${cli_win}#g" \
+            -e "s#{{CLI_MAC_ARM_URL}}#${cli_mac_arm}#g" \
+            -e "s#{{CLI_MAC_X64_URL}}#${cli_mac_x64}#g" \
+            -e "s#{{CLI_LINUX_URL}}#${cli_linux}#g" \
+            _site/*.html
           if grep -rq '{{' _site --include='*.html'; then echo "unfilled placeholder" >&2; exit 1; fi
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:

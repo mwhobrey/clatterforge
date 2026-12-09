@@ -913,11 +913,12 @@ def render_walkthrough_video(
     mp4_dest: Path,
     gif_dest: Path,
 ) -> tuple[bool, bool]:
+    if not steps:
+        raise RuntimeError("Cannot render walkthrough video without captured demo steps")
     ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg or not steps:
-        return False, False
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is required for video generation; install ffmpeg or pass --skip-video")
 
-    mp4_dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="clatterforge-video-") as tmp:
         fdir = Path(tmp)
         entries: list[tuple[Path, float]] = []
@@ -961,6 +962,7 @@ def render_walkthrough_video(
         concat_file = fdir / "frames.txt"
         concat_file.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
+        tmp_mp4 = fdir / "cli-walkthrough.mp4"
         mp4_cmd = [
             ffmpeg,
             "-y",
@@ -980,39 +982,53 @@ def render_walkthrough_video(
             "medium",
             "-movflags",
             "+faststart",
-            str(mp4_dest),
+            str(tmp_mp4),
         ]
         proc_mp4 = subprocess.run(mp4_cmd, capture_output=True, text=True)
-        mp4_ok = proc_mp4.returncode == 0 and mp4_dest.is_file()
+        if proc_mp4.returncode != 0 or not tmp_mp4.is_file() or tmp_mp4.stat().st_size == 0:
+            raise RuntimeError(
+                f"ffmpeg MP4 encode failed ({proc_mp4.returncode}): {proc_mp4.stderr.strip()}"
+            )
 
-        gif_ok = False
-        if mp4_ok:
-            palette = fdir / "palette.png"
-            pal_cmd = [
-                ffmpeg,
-                "-y",
-                "-i",
-                str(mp4_dest),
-                "-vf",
-                "fps=10,scale=960:-1:flags=lanczos,palettegen=stats_mode=diff",
-                str(palette),
-            ]
-            p1 = subprocess.run(pal_cmd, capture_output=True, text=True)
-            if p1.returncode == 0 and palette.is_file():
-                gif_cmd = [
-                    ffmpeg,
-                    "-y",
-                    "-i",
-                    str(mp4_dest),
-                    "-i",
-                    str(palette),
-                    "-lavfi",
-                    "fps=10,scale=960:-1:flags=lanczos[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=3",
-                    str(gif_dest),
-                ]
-                p2 = subprocess.run(gif_cmd, capture_output=True, text=True)
-                gif_ok = p2.returncode == 0 and gif_dest.is_file()
-        return mp4_ok, gif_ok
+        palette = fdir / "palette.png"
+        pal_cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(tmp_mp4),
+            "-vf",
+            "fps=10,scale=960:-1:flags=lanczos,palettegen=stats_mode=diff",
+            str(palette),
+        ]
+        p1 = subprocess.run(pal_cmd, capture_output=True, text=True)
+        if p1.returncode != 0 or not palette.is_file():
+            raise RuntimeError(
+                f"ffmpeg palette generation failed ({p1.returncode}): {p1.stderr.strip()}"
+            )
+
+        tmp_gif = fdir / "cli-walkthrough.gif"
+        gif_cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(tmp_mp4),
+            "-i",
+            str(palette),
+            "-lavfi",
+            "fps=10,scale=960:-1:flags=lanczos[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=3",
+            str(tmp_gif),
+        ]
+        p2 = subprocess.run(gif_cmd, capture_output=True, text=True)
+        if p2.returncode != 0 or not tmp_gif.is_file() or tmp_gif.stat().st_size == 0:
+            raise RuntimeError(
+                f"ffmpeg GIF encode failed ({p2.returncode}): {p2.stderr.strip()}"
+            )
+
+        mp4_dest.parent.mkdir(parents=True, exist_ok=True)
+        gif_dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(tmp_mp4, mp4_dest)
+        shutil.copy2(tmp_gif, gif_dest)
+        return True, True
 
 
 def clip_words(text: str, max_len: int) -> str:
@@ -1398,8 +1414,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out-dir", type=Path, help="Output folder (default: dist/press-kit/v<version>)")
     parser.add_argument("--skip-demo", action="store_true", help="Do not run CLI demo capture")
     parser.add_argument("--skip-media", action="store_true", help="Skip Pillow card and video generation")
-    parser.add_argument("--skip-video", action="store_true", help="Skip ffmpeg MP4/GIF video encoding")
+    parser.add_argument("--skip-video", action="store_true", help="Skip ffmpeg MP4/GIF video encoding (fail closed otherwise when ffmpeg is absent)")
     parser.add_argument("--no-zip", action="store_true", help="Do not create release press kit zip archive")
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace an existing non-empty press-kit output directory (only allowed if it already contains manifest.json)",
+    )
     return parser.parse_args(argv)
 
 
@@ -1442,15 +1463,50 @@ def resolve_config(args: argparse.Namespace) -> PressKitConfig:
 
 def build_press_kit(args: argparse.Namespace) -> dict[str, Any]:
     cfg = resolve_config(args)
+
+    # Validate runtime dependencies and output directory safety before deleting or writing anything.
+    want_demo = bool(args.cli_bin and not args.skip_demo)
+    want_media = not args.skip_media
+    want_video = want_demo and want_media and not args.skip_video
+
+    if want_demo:
+        exe = args.cli_bin.resolve()
+        if not exe.is_file():
+            raise FileNotFoundError(f"CLI executable not found: {exe}")
+        if not shutil.which("git"):
+            raise RuntimeError("git executable is required to capture CLI demo")
+    if want_media:
+        try:
+            import PIL  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError("Pillow (PIL) is required unless --skip-media is passed") from exc
+    if want_video and not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg is required for video generation; install ffmpeg or pass --skip-video")
+
     out_dir = (args.out_dir or (REPO_ROOT / "dist" / "press-kit" / f"v{cfg.version}")).resolve()
+    replace_existing = False
     if out_dir.exists():
+        if not out_dir.is_dir():
+            raise ValueError(f"Output path exists and is not a directory: {out_dir}")
+        if any(out_dir.iterdir()):
+            if not args.overwrite:
+                raise ValueError(
+                    f"Output directory is not empty: {out_dir}. Pass --overwrite to replace an existing press-kit directory."
+                )
+            if not (out_dir / "manifest.json").is_file():
+                raise ValueError(
+                    f"Refusing to overwrite non-empty directory without press-kit manifest.json: {out_dir}"
+                )
+            replace_existing = True
+
+    if replace_existing:
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     collect_brand_and_shots(out_dir)
 
     demo_steps: list[DemoStep] = []
-    if args.cli_bin and not args.skip_demo:
+    if want_demo:
         demo_steps = capture_cli_demo(args.cli_bin, cfg.version)
         video_dir = out_dir / "video"
         video_dir.mkdir(parents=True, exist_ok=True)
@@ -1460,11 +1516,7 @@ def build_press_kit(args: argparse.Namespace) -> dict[str, Any]:
         (video_dir / "cli-transcript.txt").write_text("\n".join(transcript_parts), encoding="utf-8")
 
     media_generated: list[str] = []
-    if not args.skip_media:
-        try:
-            import PIL  # noqa: F401
-        except ImportError as exc:
-            raise RuntimeError("Pillow (PIL) is required unless --skip-media is passed") from exc
+    if want_media:
         wide_card = out_dir / "images" / "release-card-1280x640.png"
         square_card = out_dir / "images" / "release-card-square-1200x1200.png"
         render_release_card_wide(cfg, wide_card)
@@ -1477,11 +1529,10 @@ def build_press_kit(args: argparse.Namespace) -> dict[str, Any]:
             if not args.skip_video:
                 mp4_path = out_dir / "video" / "cli-walkthrough.mp4"
                 gif_path = out_dir / "video" / "cli-walkthrough.gif"
-                mp4_ok, gif_ok = render_walkthrough_video(cfg, demo_steps, mp4_path, gif_path)
-                if mp4_ok:
-                    media_generated.append(mp4_path.relative_to(out_dir).as_posix())
-                if gif_ok:
-                    media_generated.append(gif_path.relative_to(out_dir).as_posix())
+                render_walkthrough_video(cfg, demo_steps, mp4_path, gif_path)
+                media_generated.extend(
+                    [mp4_path.relative_to(out_dir).as_posix(), gif_path.relative_to(out_dir).as_posix()]
+                )
 
     social = build_social_posts(cfg)
     pre_assets = inventory_assets(out_dir)
