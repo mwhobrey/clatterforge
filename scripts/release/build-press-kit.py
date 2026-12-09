@@ -1484,7 +1484,6 @@ def build_press_kit(args: argparse.Namespace) -> dict[str, Any]:
         raise RuntimeError("ffmpeg is required for video generation; install ffmpeg or pass --skip-video")
 
     out_dir = (args.out_dir or (REPO_ROOT / "dist" / "press-kit" / f"v{cfg.version}")).resolve()
-    replace_existing = False
     if out_dir.exists():
         if not out_dir.is_dir():
             raise ValueError(f"Output path exists and is not a directory: {out_dir}")
@@ -1497,70 +1496,78 @@ def build_press_kit(args: argparse.Namespace) -> dict[str, Any]:
                 raise ValueError(
                     f"Refusing to overwrite non-empty directory without press-kit manifest.json: {out_dir}"
                 )
-            replace_existing = True
 
-    if replace_existing:
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(dir=out_dir.parent, prefix=".press-kit-stage-"))
+    try:
+        collect_brand_and_shots(stage_dir)
 
-    collect_brand_and_shots(out_dir)
+        demo_steps: list[DemoStep] = []
+        if want_demo:
+            demo_steps = capture_cli_demo(args.cli_bin, cfg.version)
+            video_dir = stage_dir / "video"
+            video_dir.mkdir(parents=True, exist_ok=True)
+            transcript_parts = []
+            for idx, step in enumerate(demo_steps, 1):
+                transcript_parts.append(f"### Step {idx}: {step.title}\n$ {step.command}\n{step.output}\n")
+            (video_dir / "cli-transcript.txt").write_text("\n".join(transcript_parts), encoding="utf-8")
 
-    demo_steps: list[DemoStep] = []
-    if want_demo:
-        demo_steps = capture_cli_demo(args.cli_bin, cfg.version)
-        video_dir = out_dir / "video"
-        video_dir.mkdir(parents=True, exist_ok=True)
-        transcript_parts = []
-        for idx, step in enumerate(demo_steps, 1):
-            transcript_parts.append(f"### Step {idx}: {step.title}\n$ {step.command}\n{step.output}\n")
-        (video_dir / "cli-transcript.txt").write_text("\n".join(transcript_parts), encoding="utf-8")
+        media_generated: list[str] = []
+        if want_media:
+            wide_card = stage_dir / "images" / "release-card-1280x640.png"
+            square_card = stage_dir / "images" / "release-card-square-1200x1200.png"
+            render_release_card_wide(cfg, wide_card)
+            render_release_card_square(cfg, square_card)
+            media_generated.extend(
+                [wide_card.relative_to(stage_dir).as_posix(), square_card.relative_to(stage_dir).as_posix()]
+            )
+            if demo_steps:
+                still_path = stage_dir / "images" / "cli-walkthrough.png"
+                render_walkthrough_still(cfg, demo_steps, still_path)
+                media_generated.append(still_path.relative_to(stage_dir).as_posix())
+                if not args.skip_video:
+                    mp4_path = stage_dir / "video" / "cli-walkthrough.mp4"
+                    gif_path = stage_dir / "video" / "cli-walkthrough.gif"
+                    render_walkthrough_video(cfg, demo_steps, mp4_path, gif_path)
+                    media_generated.extend(
+                        [mp4_path.relative_to(stage_dir).as_posix(), gif_path.relative_to(stage_dir).as_posix()]
+                    )
 
-    media_generated: list[str] = []
-    if want_media:
-        wide_card = out_dir / "images" / "release-card-1280x640.png"
-        square_card = out_dir / "images" / "release-card-square-1200x1200.png"
-        render_release_card_wide(cfg, wide_card)
-        render_release_card_square(cfg, square_card)
-        media_generated.extend([wide_card.relative_to(out_dir).as_posix(), square_card.relative_to(out_dir).as_posix()])
-        if demo_steps:
-            still_path = out_dir / "images" / "cli-walkthrough.png"
-            render_walkthrough_still(cfg, demo_steps, still_path)
-            media_generated.append(still_path.relative_to(out_dir).as_posix())
-            if not args.skip_video:
-                mp4_path = out_dir / "video" / "cli-walkthrough.mp4"
-                gif_path = out_dir / "video" / "cli-walkthrough.gif"
-                render_walkthrough_video(cfg, demo_steps, mp4_path, gif_path)
-                media_generated.extend(
-                    [mp4_path.relative_to(out_dir).as_posix(), gif_path.relative_to(out_dir).as_posix()]
-                )
+        social = build_social_posts(cfg)
+        pre_assets = inventory_assets(stage_dir)
+        render_markdown_docs(cfg, stage_dir, social, pre_assets)
 
-    social = build_social_posts(cfg)
-    pre_assets = inventory_assets(out_dir)
-    render_markdown_docs(cfg, out_dir, social, pre_assets)
+        # First verification pass over all generated text files before writing manifest.json.
+        verify_generated_texts(stage_dir)
 
-    # First verification pass over all generated text files before writing manifest.json.
-    verify_generated_texts(out_dir)
+        assets = inventory_assets(stage_dir)
+        # Re-render README so its asset table includes the generated markdown files too.
+        render_markdown_docs(cfg, stage_dir, social, assets)
+        assets = inventory_assets(stage_dir)
 
-    assets = inventory_assets(out_dir)
-    # Re-render README so its asset table includes the generated markdown files too.
-    render_markdown_docs(cfg, out_dir, social, assets)
-    assets = inventory_assets(out_dir)
+        manifest = {
+            "version": cfg.version,
+            "date": cfg.date,
+            "headline": cfg.headline,
+            "repo_url": cfg.repo_url,
+            "site_url": cfg.site_url,
+            "release_url": cfg.release_url,
+            "demo_captured": bool(demo_steps),
+            "media_generated": media_generated,
+            "gates": {"privacy": "passed", "doc_claims": "passed"},
+            "files": assets,
+        }
+        (stage_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    manifest = {
-        "version": cfg.version,
-        "date": cfg.date,
-        "headline": cfg.headline,
-        "repo_url": cfg.repo_url,
-        "site_url": cfg.site_url,
-        "release_url": cfg.release_url,
-        "demo_captured": bool(demo_steps),
-        "media_generated": media_generated,
-        "gates": {"privacy": "passed", "doc_claims": "passed"},
-        "files": assets,
-    }
-    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        verify_generated_texts(stage_dir)
 
-    verify_generated_texts(out_dir)
+        # Commit staged output into place only after all generation and verification gates succeed.
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
+        shutil.move(str(stage_dir), str(out_dir))
+    finally:
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
     zip_path: Path | None = None
     sha_path: Path | None = None
