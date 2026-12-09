@@ -113,11 +113,23 @@ def init_disposable_repo(repo_dir: Path, home_root: Path) -> None:
 
 
 def verify_binary(
-    exe: Path, name: str, repo_dir: Path, state_dir: Path, home_root: Path
+    exe: Path,
+    name: str,
+    repo_dir: Path,
+    state_dir: Path,
+    home_root: Path,
+    expected_version: str | None = None,
 ) -> None:
     ver = run_cli(exe, ["--version"], repo_dir, state_dir, home_root)
     if ver.returncode != 0 or not ver.stdout.strip():
         raise RuntimeError(f"{name} --version failed ({ver.returncode}): {ver.stderr}")
+    if expected_version:
+        target = expected_version.lstrip("v").strip()
+        tokens = ver.stdout.strip().split()
+        if target not in tokens:
+            raise RuntimeError(
+                f"{name} --version mismatch: expected {target!r} in {ver.stdout.strip()!r}"
+            )
 
     help_res = run_cli(exe, ["--help"], repo_dir, state_dir, home_root)
     if help_res.returncode != 0:
@@ -169,6 +181,10 @@ def main() -> int:
         default="target/debug",
         help="Directory containing clatterforge, clforge, and clatter executables",
     )
+    parser.add_argument(
+        "--expected-version",
+        help="Fail unless `<binary> --version` reports this version string",
+    )
     args = parser.parse_args()
     bin_dir = Path(args.bin_dir).resolve()
 
@@ -181,7 +197,14 @@ def main() -> int:
         for idx, name in enumerate(BIN_NAMES):
             exe = resolve_binary(bin_dir, name)
             state_dir = tmp_path / f"state-{idx}"
-            verify_binary(exe, name, repo_dir, state_dir, home_root)
+            verify_binary(
+                exe,
+                name,
+                repo_dir,
+                state_dir,
+                home_root,
+                expected_version=args.expected_version,
+            )
             print(f"[ok] {name} ({exe.name}) passed smoke checks")
 
     return 0

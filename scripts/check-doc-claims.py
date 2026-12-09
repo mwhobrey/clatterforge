@@ -34,7 +34,7 @@ RETIRED = [
 MAINTAINED = [
     'README.md', 'CONTRIBUTING.md', 'SECURITY.md',
     'docs/ARCHITECTURE.md', 'docs/RELEASE.md', 'docs/runbook/integration.md',
-    'docs/runbook/packaging.md', 'docs/runbook/managed-host.md',
+    'docs/runbook/packaging.md', 'docs/runbook/press-kit.md', 'docs/runbook/managed-host.md',
     'docs/PROVIDER_POLICY.md',
     'site/index.html',
     'site/examples.html',

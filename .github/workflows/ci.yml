@@ -40,6 +40,8 @@ jobs:
           }
       - name: Verify release manifest merging
         run: python scripts/test-merge-manifests.py
+      - name: Verify release press kit generator
+        run: python scripts/test-press-kit.py
       - run: cargo +1.90.0 build --locked --workspace
       - name: Verify managed-host restart and isolation
         run: python scripts/test-managed-host.py target/debug/clatterforge.exe
@@ -96,6 +98,7 @@ jobs:
           python3 scripts/check-privacy.py --history
           python3 scripts/test-check-doc-claims.py
           python3 scripts/check-doc-claims.py
+          python3 scripts/test-press-kit.py
       - run: rustup toolchain install 1.90.0 --profile minimal
       - run: cargo +1.90.0 install cargo-audit --version 0.22.2 --locked
       - run: cargo +1.90.0 audit --file Cargo.lock

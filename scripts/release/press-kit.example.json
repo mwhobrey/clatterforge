@@ -1,0 +1,13 @@
+{
+  "version": "0.2.0",
+  "headline": "Unified CLI for supervised coding agents",
+  "summary": "Clatterforge 0.2.0 introduces clatterforge, clforge, and clatter: a local-first daily-driver CLI with digest-bound approvals, hybrid local/HTTP transport, live verification progress, shell completions, and standalone release archives.",
+  "highlights": [
+    "Three CLI names (clatterforge, clforge, clatter) plus opt-in forge shell alias via completions (bash, zsh, fish, powershell)",
+    "Digest-bound daily-driver loop (new, status --here, approve, run, diff, logs, review, apply, deliver) with separate execution, verification, and review verdicts",
+    "Hybrid local/HTTP transport with fail-closed --url/--remote, auto-discovery for running local servers, and read-only doctor",
+    "Standalone CLI archives (.zip / .tar.gz) with per-user installers alongside Windows, macOS, and Linux desktop builds"
+  ],
+  "repo_url": "https://github.com/<owner>/clatterforge",
+  "site_url": "https://<owner>.github.io/clatterforge/"
+}

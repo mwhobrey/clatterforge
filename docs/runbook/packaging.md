@@ -121,7 +121,7 @@ Code signing (a platform-trusted signature on the executable) is separate from u
 
 ## Marketing evidence
 
-The marketing site's `site/examples.html` contains a worked example of two shipped onboarding fixes, reproduced directly against production functions. It is explicitly not an agent-workflow benchmark or desktop walkthrough. Its PDF and evidence ZIP live under `site/downloads/acceptance-protection/`; screenshots live under `site/shots/examples/`. Keep host paths and author metadata out of public assets, including PDF text and ZIP members, and refresh both the internal ZIP checksums and the download checksums after changing evidence. Keep pages at the site root unless the Pages placeholder substitution is expanded to nested HTML.
+The marketing site's `site/examples.html` contains a worked example of two shipped onboarding fixes, reproduced directly against production functions. It is explicitly not an agent-workflow benchmark or desktop walkthrough. Its PDF and evidence ZIP live under `site/downloads/acceptance-protection/`; screenshots live under `site/shots/examples/`. Keep host paths and author metadata out of public assets, including PDF text and ZIP members, and refresh both the internal ZIP checksums and the download checksums after changing evidence. Keep pages at the site root unless the Pages placeholder substitution is expanded to nested HTML. For per-release announcement cards, demo video/GIF, fact sheets, and social post drafts, see the [release press kit runbook](press-kit.md).
 
 ## Not covered
 
