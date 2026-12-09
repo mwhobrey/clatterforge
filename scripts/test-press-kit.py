@@ -199,6 +199,66 @@ class PressKitTests(unittest.TestCase):
             self.assertFalse(mp4.exists())
             self.assertFalse(gif.exists())
 
+    def test_failed_generation_leaves_output_dir_retryable(self):
+        users = "Us" + "ers"
+        bad_summary = "Stored at C:\\" + users + "\\alice\\private\\repo."
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "v0.2.0"
+            with self.assertRaises(ValueError):
+                module.build_press_kit(
+                    module.parse_args(
+                        [
+                            "--version",
+                            "0.2.0",
+                            "--summary",
+                            bad_summary,
+                            "--out-dir",
+                            str(out_dir),
+                            "--skip-demo",
+                            "--skip-media",
+                            "--no-zip",
+                        ]
+                    )
+                )
+            self.assertFalse(out_dir.exists())
+
+            # Retrying the same target without --overwrite succeeds once input is clean.
+            module.build_press_kit(
+                module.parse_args(
+                    [
+                        "--version",
+                        "0.2.0",
+                        "--out-dir",
+                        str(out_dir),
+                        "--skip-demo",
+                        "--skip-media",
+                        "--no-zip",
+                    ]
+                )
+            )
+            self.assertTrue((out_dir / "manifest.json").is_file())
+            manifest_before = (out_dir / "manifest.json").read_text(encoding="utf-8")
+
+            # A failed --overwrite rebuild leaves the prior valid manifest intact.
+            with self.assertRaises(ValueError):
+                module.build_press_kit(
+                    module.parse_args(
+                        [
+                            "--version",
+                            "0.2.0",
+                            "--summary",
+                            bad_summary,
+                            "--out-dir",
+                            str(out_dir),
+                            "--skip-demo",
+                            "--skip-media",
+                            "--no-zip",
+                            "--overwrite",
+                        ]
+                    )
+                )
+            self.assertEqual((out_dir / "manifest.json").read_text(encoding="utf-8"), manifest_before)
+
     def test_retired_claims_gate_rejects_stale_wording(self):
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "v0.2.0"
