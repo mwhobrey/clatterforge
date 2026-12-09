@@ -71,6 +71,14 @@ class PressKitTests(unittest.TestCase):
                     self.assertNotIn(":", member)
 
     def test_privacy_gate_rejects_personal_identifiers(self):
+        # Assemble synthetic path/email dynamically so tracked test source never triggers check-privacy.py.
+        users = "Us" + "ers"
+        sample = (
+            "Stored at C:\\"
+            + users
+            + "\\alice\\private\\repo and emailed bob@"
+            + "realcompany.com."
+        )
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "v0.2.0"
             args = module.parse_args(
@@ -78,7 +86,7 @@ class PressKitTests(unittest.TestCase):
                     "--version",
                     "0.2.0",
                     "--summary",
-                    r"Stored at C:\Users\alice\private\repo and emailed bob@realcompany.com.",
+                    sample,
                     "--out-dir",
                     str(out_dir),
                     "--skip-demo",
@@ -90,6 +98,106 @@ class PressKitTests(unittest.TestCase):
                 module.build_press_kit(args)
             msg = str(ctx.exception)
             self.assertIn("privacy", msg)
+
+    def test_refuses_nonempty_output_dir_without_overwrite_or_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            unrelated = Path(tmp) / "dist"
+            unrelated.mkdir()
+            sentinel = unrelated / "keep.txt"
+            sentinel.write_text("keep", encoding="utf-8")
+
+            with self.assertRaises(ValueError):
+                module.build_press_kit(
+                    module.parse_args(
+                        [
+                            "--version",
+                            "0.2.0",
+                            "--out-dir",
+                            str(unrelated),
+                            "--skip-demo",
+                            "--skip-media",
+                            "--no-zip",
+                        ]
+                    )
+                )
+            self.assertTrue(sentinel.is_file())
+
+            with self.assertRaises(ValueError) as ctx:
+                module.build_press_kit(
+                    module.parse_args(
+                        [
+                            "--version",
+                            "0.2.0",
+                            "--out-dir",
+                            str(unrelated),
+                            "--skip-demo",
+                            "--skip-media",
+                            "--no-zip",
+                            "--overwrite",
+                        ]
+                    )
+                )
+            self.assertIn("manifest.json", str(ctx.exception))
+            self.assertTrue(sentinel.is_file())
+
+            kit_dir = Path(tmp) / "kit"
+            module.build_press_kit(
+                module.parse_args(
+                    [
+                        "--version",
+                        "0.2.0",
+                        "--out-dir",
+                        str(kit_dir),
+                        "--skip-demo",
+                        "--skip-media",
+                        "--no-zip",
+                    ]
+                )
+            )
+            stale = kit_dir / "stale.txt"
+            stale.write_text("stale", encoding="utf-8")
+            module.build_press_kit(
+                module.parse_args(
+                    [
+                        "--version",
+                        "0.2.0",
+                        "--out-dir",
+                        str(kit_dir),
+                        "--skip-demo",
+                        "--skip-media",
+                        "--no-zip",
+                        "--overwrite",
+                    ]
+                )
+            )
+            self.assertFalse(stale.exists())
+            self.assertTrue((kit_dir / "manifest.json").is_file())
+
+    def test_video_generation_fails_closed_when_ffmpeg_missing(self):
+        import shutil
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            video_dir = Path(tmp) / "video"
+            mp4 = video_dir / "cli-walkthrough.mp4"
+            gif = video_dir / "cli-walkthrough.gif"
+            cfg = module.PressKitConfig(
+                version="0.2.0",
+                date="2026-12-09",
+                headline="Test",
+                summary="Test summary",
+                highlights=["One"],
+                repo_url="https://github.com/example/clatterforge",
+                site_url="https://example.github.io/clatterforge/",
+                release_url="https://github.com/example/clatterforge/releases/tag/v0.2.0",
+            )
+            steps = [module.DemoStep(title="Version", command="clforge --version", output="clforge 0.2.0")]
+            with mock.patch.object(shutil, "which", return_value=None):
+                with self.assertRaises(RuntimeError) as ctx:
+                    module.render_walkthrough_video(cfg, steps, mp4, gif)
+            self.assertIn("ffmpeg", str(ctx.exception).lower())
+            self.assertFalse(mp4.exists())
+            self.assertFalse(gif.exists())
 
     def test_retired_claims_gate_rejects_stale_wording(self):
         with tempfile.TemporaryDirectory() as tmp:
