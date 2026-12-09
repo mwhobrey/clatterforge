@@ -40,7 +40,8 @@ These remain separate validation and distribution obligations.
 3. Push the tag `v<version>`. The release workflow builds every platform and creates a **draft** release; nothing is public yet.
 4. The release workflow installs each desktop artifact and runs the installed-artifact smoke test before uploading, and packages and smoke-tests the standalone CLI archives (`scripts/release/smoke-cli.py` against `clatterforge`, `clforge`, and `clatter`); a failure stops the draft. Building, generating an installer and installing it do not show the app works.
 5. On a real Windows desktop, install the draft's Windows installer and run the smoke test there; it must report `native-webview` and pass, because CI can only check the served UI on Windows.
-6. Publish the draft. That makes `releases/latest/download/latest.json` live for installed apps.
+6. Generate, inspect, and privacy-check the release press kit (`python scripts/release/build-press-kit.py --version <version> --cli-bin <path-to-clforge>`) following the [press kit runbook](runbook/press-kit.md), reviewing the cards, CLI demo video/GIF, fact sheet, and social drafts under `dist/press-kit/v<version>/`.
+7. Publish the draft. That makes `releases/latest/download/latest.json` live for installed apps. Next, announce with assets and verified copy from the press kit.
 
 The [packaging runbook](runbook/packaging.md) describes the workflow, its required secrets and local builds.
 

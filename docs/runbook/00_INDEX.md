@@ -11,6 +11,7 @@
 - [Verifier sandbox](sandbox.md)
 - [Managed host](managed-host.md)
 - [Packaging and updates](packaging.md)
+- [Release press kit](press-kit.md)
 - [Windows CLI adapters](windows-cli.md)
 - [Provider terms and authentication](../PROVIDER_POLICY.md)
 - [Git workflow](git.md)

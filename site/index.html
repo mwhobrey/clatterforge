@@ -114,6 +114,10 @@
         <figcaption><p class="fig-no">Fig. 3 · Provenance</p><p>Every task keeps who approved what, against which assignment, with which evidence.</p></figcaption>
       </figure>
     </div>
+    <figure class="fig fig-cli">
+      <div class="fig-frame"><img src="shots/cli-walkthrough.png" width="1280" height="720" alt="Clatterforge CLI walkthrough showing clforge approve, supervised clforge run, candidate clforge diff, and clforge show with separate process, verification, and review verdicts." loading="lazy"></div>
+      <figcaption><p class="fig-no">Fig. 4 · Unified CLI</p><p>The same digest-bound approval, isolated worktree run, diff review and separate verdicts directly from your terminal via <code>clatterforge</code>, <code>clforge</code> or <code>clatter</code>.</p></figcaption>
+    </figure>
     <p class="margin-note"><span>Note</span> The worker in these screenshots is the built-in deterministic test worker (<code>fake-process-v1</code>), so the demo runs anywhere. In use it is a supported coding CLI. New project profiles protect recognized tracked tests and verifier metadata by default. Required specialist reviews are bound to the candidate and full host diff; incomplete coverage stops the run even when tests pass. Existing profiles retain their contracts until explicitly re-onboarded.</p>
     <p class="margin-note"><span>Evidence</span> Inspect two worked examples: <a href="examples.html">01 / protecting acceptance inputs</a> (real onboarding defects, before-and-after output, and production patch) and <a href="adversarial-verifier.html">02 / independent adversarial verifier</a> (re-runnable 5-scenario harness rejecting a 94.3% random-pass solver and testing counterexample-guided repair).</p>
   </section>
@@ -199,7 +203,7 @@
       <div class="asm asm-main">
         <p class="callout">A</p>
         <h3>Main forge</h3>
-        <p>The desktop app. Owns state, approvals, supervision and policy, with HTTP and MCP interfaces over the same task lifecycle.</p>
+        <p>The desktop app and unified CLI. Owns state, approvals, supervision and policy, with HTTP and MCP interfaces over the same task lifecycle.</p>
         <p class="asm-os">Windows · macOS · Linux</p>
       </div>
       <div class="asm-link" aria-hidden="true"></div>
@@ -216,15 +220,22 @@
           <p>The same interface served by the forge, for review from another machine.</p>
           <p class="asm-os">Loopback by default</p>
         </div>
+        <div class="asm">
+          <p class="callout">D</p>
+          <h3>Unified CLI <code>clatterforge · clforge · clatter</code></h3>
+          <p>Daily-driver terminal loop, read-only <code>doctor</code>, shell completions with opt-in <code>forge</code> alias, and hybrid local/HTTP mode.</p>
+          <p class="asm-os">Windows · macOS · Linux</p>
+        </div>
       </div>
     </div>
+    <p class="margin-note"><span>CLI</span> Read the <a href="{{REPO}}/blob/main/docs/runbook/cli.md">CLI runbook</a> for daily-driver commands, hybrid local/HTTP mode and opt-in <code>forge</code> shell completions.</p>
   </section>
 
   <section class="part" id="parts">
     <header class="part-head">
       <p class="part-no">Sheet 05</p>
       <h2>Parts list <span class="rev">rev {{VERSION}}</span></h2>
-      <p class="part-sub">The Windows, macOS and AppImage builds update themselves, and every update is signed and verified before it installs; the <code>.deb</code> has no update channel yet, so install each new release yourself. State lives outside the install folder, so updates and uninstalls leave it alone.</p>
+      <p class="part-sub">Desktop installers for Windows, macOS and AppImage update themselves, and every update is signed and verified before it installs; the <code>.deb</code> and standalone CLI archives have no auto-update channel yet, so install each new release yourself. State lives outside the install folder, so updates and uninstalls leave it alone.</p>
     </header>
     <table class="bom">
       <thead>
@@ -266,6 +277,34 @@
           <td data-label="Finish" class="finish">No auto-update yet; install new releases yourself</td>
           <td><a class="get" href="{{REPO}}/releases/download/v{{VERSION}}/Clatterforge_{{VERSION}}_amd64.deb">Download</a></td>
         </tr>
+        <tr>
+          <td class="item">6</td>
+          <th scope="row">Windows CLI <small>x64</small></th>
+          <td data-label="Part"><code>clatterforge-cli-{{VERSION}}-x86_64-pc-windows-msvc.zip</code></td>
+          <td data-label="Finish" class="finish raw">Standalone clatterforge, clforge, clatter + install-cli.ps1. Static CRT; executable not code-signed yet</td>
+          <td><a class="get" href="{{REPO}}/releases/download/v{{VERSION}}/clatterforge-cli-{{VERSION}}-x86_64-pc-windows-msvc.zip">Download</a></td>
+        </tr>
+        <tr>
+          <td class="item">7</td>
+          <th scope="row">macOS CLI <small>Apple silicon</small></th>
+          <td data-label="Part"><code>clatterforge-cli-{{VERSION}}-aarch64-apple-darwin.tar.gz</code></td>
+          <td data-label="Finish" class="finish">Standalone clatterforge, clforge, clatter + install-cli.sh (unsigned binary; desktop .dmg is signed and notarized)</td>
+          <td><a class="get" href="{{REPO}}/releases/download/v{{VERSION}}/clatterforge-cli-{{VERSION}}-aarch64-apple-darwin.tar.gz">Download</a></td>
+        </tr>
+        <tr>
+          <td class="item">8</td>
+          <th scope="row">macOS CLI <small>Intel</small></th>
+          <td data-label="Part"><code>clatterforge-cli-{{VERSION}}-x86_64-apple-darwin.tar.gz</code></td>
+          <td data-label="Finish" class="finish">Standalone clatterforge, clforge, clatter + install-cli.sh (unsigned binary; desktop .dmg is signed and notarized)</td>
+          <td><a class="get" href="{{REPO}}/releases/download/v{{VERSION}}/clatterforge-cli-{{VERSION}}-x86_64-apple-darwin.tar.gz">Download</a></td>
+        </tr>
+        <tr>
+          <td class="item">9</td>
+          <th scope="row">Linux CLI <small>x86_64</small></th>
+          <td data-label="Part"><code>clatterforge-cli-{{VERSION}}-x86_64-unknown-linux-gnu.tar.gz</code></td>
+          <td data-label="Finish" class="finish">Standalone clatterforge, clforge, clatter + install-cli.sh (unsigned binary)</td>
+          <td><a class="get" href="{{REPO}}/releases/download/v{{VERSION}}/clatterforge-cli-{{VERSION}}-x86_64-unknown-linux-gnu.tar.gz">Download</a></td>
+        </tr>
       </tbody>
     </table>
     <p class="margin-note"><span>Also</span> signatures and release notes on the <a href="{{REPO}}/releases/latest">release page</a>. To build from source, start with the <a href="{{REPO}}#readme">README</a> and the <a href="{{REPO}}/blob/main/docs/FIRST_AGENT.md">first-agent guide</a>.</p>
@@ -276,6 +315,7 @@
     <p>Clatterforge is Apache-2.0. Dependencies keep their own terms (<a href="{{REPO}}/blob/main/THIRD_PARTY_NOTICES.md">notices</a>). Models and coding CLIs are installed and licensed separately.</p>
     <nav aria-label="Project">
       <a href="{{REPO}}/blob/main/docs/ARCHITECTURE.md">Architecture</a>
+      <a href="{{REPO}}/blob/main/docs/runbook/cli.md">CLI</a>
       <a href="{{REPO}}/blob/main/docs/runbook/00_INDEX.md">Runbook</a>
       <a href="{{REPO}}/blob/main/CONTRIBUTING.md">Contributing</a>
       <a href="{{REPO}}/issues">Issues</a>

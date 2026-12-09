@@ -295,6 +295,7 @@ h1, h2, h3 { color: var(--white); }
 }
 .fig-row { display: grid; gap: 40px; margin-top: 56px; }
 @media (min-width: 900px) { .fig-row { grid-template-columns: 1.35fr 1fr; align-items: start; } }
+.fig-cli { margin-top: 56px; }
 
 /* Phones: tables become stacked records. */
 @media (max-width: 760px) {

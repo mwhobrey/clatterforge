@@ -44,7 +44,11 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           version=$(python3 -c 'import json; print(json.load(open("gui/src-tauri/tauri.conf.json"))["version"])')
+          cargo_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           pubkey=$(python3 -c 'import json; print(json.load(open("gui/src-tauri/tauri.conf.json"))["plugins"]["updater"]["pubkey"].strip())')
+          if [ "$cargo_version" != "$version" ]; then
+            echo "root Cargo.toml version ($cargo_version) does not match tauri.conf.json version ($version)" >&2; exit 1
+          fi
           if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "v$version" ]; then
             echo "tag $REF_NAME does not match app version $version" >&2; exit 1
           fi
@@ -127,7 +131,7 @@ jobs:
           $extract = Join-Path $env:RUNNER_TEMP 'smoke-cli-win'
           if (Test-Path $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }
           Expand-Archive -Path $zip.FullName -DestinationPath $extract -Force
-          python scripts/release/smoke-cli.py $extract
+          python scripts/release/smoke-cli.py $extract --expected-version $env:VERSION
           Remove-Item -LiteralPath $extract -Recurse -Force
       - name: Apple notarization key
         if: startsWith(matrix.name, 'macos')
@@ -180,7 +184,7 @@ jobs:
           tar -xzf "$tarball" -C "$extract"
           bin_dir=$(find "$extract" -maxdepth 2 -type d -name bin | head -n 1)
           [ -n "$bin_dir" ] || { echo 'extracted bin dir not found' >&2; exit 1; }
-          python3 scripts/release/smoke-cli.py "$bin_dir"
+          python3 scripts/release/smoke-cli.py "$bin_dir" --expected-version "$VERSION"
           rm -rf "$extract"
       # Installing is not evidence the app works: install what was just built and smoke-test it
       # (backend, frontend, one UI interaction) before anything is uploaded. See docs/RELEASE.md.
