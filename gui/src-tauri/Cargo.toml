@@ -2,7 +2,7 @@
 
 [package]
 name = "clatterforge-desktop"
-version = "0.2.0"
+version = "0.2.1"
 description = "Clatterforge desktop interface"
 authors = ["Clatterforge contributors"]
 license = "Apache-2.0"

@@ -1,11 +1,11 @@
 {
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Deterministic agent orchestration, multi-tier CLI routing, and verified execution",
   "homepage": "https://github.com/<owner>/clatterforge",
   "license": "Apache-2.0",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/<owner>/clatterforge/releases/download/v0.2.0/clatterforge-cli-0.2.0-x86_64-pc-windows-msvc.zip",
+      "url": "https://github.com/<owner>/clatterforge/releases/download/v0.2.1/clatterforge-cli-0.2.1-x86_64-pc-windows-msvc.zip",
       "hash": "REPLACE_WITH_SHA256_WINDOWS_ZIP"
     }
   },

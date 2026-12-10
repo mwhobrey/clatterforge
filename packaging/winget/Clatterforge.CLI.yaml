@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: Clatterforge.CLI
-PackageVersion: 0.2.0
+PackageVersion: 0.2.1
 PackageLocale: en-US
 Publisher: Clatterforge
 PublisherUrl: https://github.com/<owner>/clatterforge
@@ -23,7 +23,7 @@ Installers:
         PortableCommandAlias: clforge
       - RelativeFilePath: clatter.exe
         PortableCommandAlias: clatter
-    InstallerUrl: https://github.com/<owner>/clatterforge/releases/download/v0.2.0/clatterforge-cli-0.2.0-x86_64-pc-windows-msvc.zip
+    InstallerUrl: https://github.com/<owner>/clatterforge/releases/download/v0.2.1/clatterforge-cli-0.2.1-x86_64-pc-windows-msvc.zip
     InstallerSha256: REPLACE_WITH_SHA256_WINDOWS_ZIP
 ManifestType: singleton
 ManifestVersion: 1.6.0
