@@ -78,6 +78,9 @@ class PressKitConfig:
     repo_url: str
     site_url: str
     release_url: str
+    spotlight_label: str | None = None
+    spotlight_url: str | None = None
+    spotlight_summary: str | None = None
 
 
 def default_version() -> str:
@@ -1048,56 +1051,107 @@ def build_social_posts(cfg: PressKitConfig) -> dict[str, Any]:
     site = cfg.site_url
     h0 = cfg.highlights[0] if len(cfg.highlights) > 0 else "Unified local CLI (clatterforge / clforge / clatter)"
     h1 = cfg.highlights[1] if len(cfg.highlights) > 1 else "Digest-bound approvals & isolated Git worktrees"
+    has_spotlight = bool(cfg.spotlight_url or cfg.spotlight_summary)
+    spot_url = cfg.spotlight_url or site
+    spot_label = cfg.spotlight_label or "Worked example"
+    spot_summary = cfg.spotlight_summary or cfg.summary
 
-    # Keep X single <= 280 chars and Bluesky single <= 300 chars, including both site + release links.
-    x_links = f"Site: {site}\nRelease: {url}"
-    x_single = (
-        f"Clatterforge v{cfg.version}: {clip_words(cfg.headline, 64)}.\n"
-        f"Digest-bound scope, supervised worktrees, independent verification.\n"
-        f"{x_links}"
-    )
-    if len(x_single) > 280:
-        avail = max(24, 279 - len(x_links))
-        x_single = f"{clip_words(f'Clatterforge v{cfg.version}: {cfg.headline}', avail)}\n{x_links}"
+    if has_spotlight:
+        x_links = f"Site: {site}\nEval: {spot_url}\nRelease: {url}"
+        x_single = (
+            f"Clatterforge v{cfg.version}: {clip_words(cfg.headline, 58)}.\n"
+            f"{x_links}"
+        )
+        if len(x_single) > 280:
+            avail = max(20, 279 - len(x_links))
+            x_single = f"{clip_words(f'Clatterforge v{cfg.version}: {cfg.headline}', avail)}\n{x_links}"
 
-    x_thread = [
-        (
-            f"1/4 Clatterforge v{cfg.version} (alpha) is out: {clip_words(cfg.headline, 60)}.\n\n"
-            f"Separates worker execution, independent verification, and human review verdicts.\n\n"
-            f"Site: {site}"
-        ),
-        (
-            f"2/4 Highlights in v{cfg.version}:\n"
-            f"- {clip_words(h0, 108)}\n"
-            f"- {clip_words(h1, 108)}"
-        ),
-        (
-            "3/4 Guardrails by default:\n"
-            "- Approvals bind to exact scope + revision + assignment digest\n"
-            "- Owned process trees with timeouts & global stop\n"
-            "- Explicit integration (unstaged patch or branch/PR)"
-        ),
-        (
-            f"4/4 Works with coding CLIs you already run (plus local router & optional Ollama).\n\n"
-            f"Site: {site}\n"
-            f"Release: {url}"
-        ),
-    ]
+        spot_body_avail = max(40, 273 - len(spot_url))
+        spot_blurb = clip_words(f"{spot_label}: {spot_summary}", spot_body_avail)
+        x_thread = [
+            (
+                f"1/4 Clatterforge v{cfg.version} (alpha) is out: {clip_words(cfg.headline, 58)}.\n\n"
+                f"Separates execution, independent verification, and review across CLI & local evals.\n\n"
+                f"Site: {site}"
+            ),
+            (
+                f"2/4 Highlights in v{cfg.version}:\n"
+                f"- {clip_words(h0, 108)}\n"
+                f"- {clip_words(h1, 108)}"
+            ),
+            f"3/4 {spot_blurb}\n\n{spot_url}",
+            (
+                f"4/4 Guardrails: digest-bound scope, owned process trees & independent verification.\n\n"
+                f"Site: {site}\n"
+                f"Release: {url}"
+            ),
+        ]
 
-    bsky_single = (
-        f"Clatterforge v{cfg.version} — {clip_words(cfg.headline, 64)}.\n\n"
-        f"Approve scope + digest, supervise coding CLIs in isolated worktrees, verify independently.\n\n"
-        f"{x_links}"
-    )
-    if len(bsky_single) > 300:
-        avail = max(24, 299 - len(x_links))
-        bsky_single = f"{clip_words(f'Clatterforge v{cfg.version} — {cfg.headline}', avail)}\n{x_links}"
+        bsky_single = (
+            f"Clatterforge v{cfg.version} — {clip_words(cfg.headline, 58)}.\n"
+            f"Supervise coding CLIs & audit local evals.\n"
+            f"{x_links}"
+        )
+        if len(bsky_single) > 300:
+            avail = max(20, 299 - len(x_links))
+            bsky_single = f"{clip_words(f'Clatterforge v{cfg.version} — {cfg.headline}', avail)}\n{x_links}"
+
+        spotlight_block_text = f"{spot_label}:\n{spot_summary}\nRead the full benchmark: {spot_url}\n\n"
+        spotlight_block_md = f"**{spot_label}:** {spot_summary}\n\n"
+    else:
+        # Keep X single <= 280 chars and Bluesky single <= 300 chars, including both site + release links.
+        x_links = f"Site: {site}\nRelease: {url}"
+        x_single = (
+            f"Clatterforge v{cfg.version}: {clip_words(cfg.headline, 64)}.\n"
+            f"Digest-bound scope, supervised worktrees, independent verification.\n"
+            f"{x_links}"
+        )
+        if len(x_single) > 280:
+            avail = max(24, 279 - len(x_links))
+            x_single = f"{clip_words(f'Clatterforge v{cfg.version}: {cfg.headline}', avail)}\n{x_links}"
+
+        x_thread = [
+            (
+                f"1/4 Clatterforge v{cfg.version} (alpha) is out: {clip_words(cfg.headline, 60)}.\n\n"
+                f"Separates worker execution, independent verification, and human review verdicts.\n\n"
+                f"Site: {site}"
+            ),
+            (
+                f"2/4 Highlights in v{cfg.version}:\n"
+                f"- {clip_words(h0, 108)}\n"
+                f"- {clip_words(h1, 108)}"
+            ),
+            (
+                "3/4 Guardrails by default:\n"
+                "- Approvals bind to exact scope + revision + assignment digest\n"
+                "- Owned process trees with timeouts & global stop\n"
+                "- Explicit integration (unstaged patch or branch/PR)"
+            ),
+            (
+                f"4/4 Works with coding CLIs you already run (plus local router & optional Ollama).\n\n"
+                f"Site: {site}\n"
+                f"Release: {url}"
+            ),
+        ]
+
+        bsky_single = (
+            f"Clatterforge v{cfg.version} — {clip_words(cfg.headline, 64)}.\n\n"
+            f"Approve scope + digest, supervise coding CLIs in isolated worktrees, verify independently.\n\n"
+            f"{x_links}"
+        )
+        if len(bsky_single) > 300:
+            avail = max(24, 299 - len(x_links))
+            bsky_single = f"{clip_words(f'Clatterforge v{cfg.version} — {cfg.headline}', avail)}\n{x_links}"
+
+        spotlight_block_text = ""
+        spotlight_block_md = ""
 
     highlights_md = "\n".join(f"- {h}" for h in cfg.highlights)
     linkedin = (
         f"Clatterforge v{cfg.version} is released (alpha, Apache-2.0).\n\n"
         f"{cfg.summary}\n\n"
         f"Highlights in v{cfg.version}:\n{highlights_md}\n\n"
+        f"{spotlight_block_text}"
         f"Core architecture principle: Git worktrees isolate edits cleanly, process-tree supervision prevents runaway jobs, "
         f"and independent verifiers decide pass or fail separately from anything the coding agent claims about its own work. "
         f"Human acceptance and source integration remain explicit operator steps.\n\n"
@@ -1115,6 +1169,7 @@ def build_social_posts(cfg: PressKitConfig) -> dict[str, Any]:
         "- Runs execute in isolated Git worktrees under owned process-tree supervision and a global stop.\n"
         "- Independent verification decides pass/fail separately from agent output.\n"
         "- Integration never auto-merges: you apply as unstaged edits or deliver as a branch/PR.\n\n"
+        f"{spotlight_block_text}"
         "Honest limits: this is alpha software. Git worktrees isolate source edits rather than OS sandboxing "
         "(optional Docker / Windows AppContainer verifier sandboxing covers verifiers), macOS desktop builds "
         "are Developer ID signed + notarized, and Windows/Linux binaries are not code-signed yet (desktop updates "
@@ -1123,22 +1178,27 @@ def build_social_posts(cfg: PressKitConfig) -> dict[str, Any]:
         f"Release & source: {url}"
     )
 
+    spotlight_reddit_line = f"- {spot_label}: {spot_url}\n" if has_spotlight else ""
     reddit = (
         f"**Clatterforge v{cfg.version}** (Apache-2.0, alpha) — {cfg.headline}\n\n"
         f"{cfg.summary}\n\n"
         f"**Highlights:**\n{highlights_md}\n\n"
+        f"{spotlight_block_md}"
         "**How it works:** Approve an assignment digest -> run coding CLI in an isolated Git worktree -> "
         "check independent verifier results + diff -> explicitly apply unstaged edits or deliver a branch.\n\n"
         f"- Project overview & screenshots: {site}\n"
+        f"{spotlight_reddit_line}"
         f"- Release downloads (desktop + standalone CLI): {url}\n"
         f"- Docs & repo: {cfg.repo_url}"
     )
 
+    spotlight_discord_line = f"{spot_label}: {spot_url}\n" if has_spotlight else ""
     discord = (
         f"**Clatterforge v{cfg.version} — {cfg.headline}**\n"
         f"{cfg.summary}\n"
         f"Highlights:\n{highlights_md}\n"
         f"Overview: {site}\n"
+        f"{spotlight_discord_line}"
         f"Downloads: {url}"
     )
 
@@ -1161,6 +1221,18 @@ def render_markdown_docs(
     assets: list[dict[str, Any]],
 ) -> None:
     highlights_bullets = "\n".join(f"- {h}" for h in cfg.highlights)
+    spotlight_section = ""
+    spotlight_link = ""
+    if cfg.spotlight_url or cfg.spotlight_summary:
+        s_label = cfg.spotlight_label or "Worked example"
+        s_summary = cfg.spotlight_summary or ""
+        s_url = cfg.spotlight_url or cfg.site_url
+        spotlight_section = (
+            f"\n## Featured {s_label}\n\n"
+            f"{s_summary}\n\n"
+            f"- **Worked example & evidence:** {s_url}\n"
+        )
+        spotlight_link = f"\n- **{s_label}:** {s_url}"
 
     fact_sheet = f"""# Clatterforge v{cfg.version} — Fact Sheet
 
@@ -1177,7 +1249,7 @@ def render_markdown_docs(
 ### Key v{cfg.version} Highlights
 
 {highlights_bullets}
-
+{spotlight_section}
 ## What Clatterforge Is
 
 Clatterforge is a local-first forge for coding agents across desktop, CLI (`clatterforge`, `clforge`, `clatter`), authenticated HTTP API, and MCP.
@@ -1210,7 +1282,7 @@ Clatterforge is a local-first forge for coding agents across desktop, CLI (`clat
 
 - **Release:** {cfg.release_url}
 - **Source repository:** {cfg.repo_url}
-- **Project site:** {cfg.site_url}
+- **Project site:** {cfg.site_url}{spotlight_link}
 """
     (out_dir / "FACT_SHEET.md").write_text(fact_sheet, encoding="utf-8")
 
@@ -1410,6 +1482,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--repo-url", help="Public repository URL")
     parser.add_argument("--site-url", help="Public project site URL")
     parser.add_argument("--release-url", help="Release tag URL")
+    parser.add_argument("--spotlight-label", help="Optional label for a featured worked example or study")
+    parser.add_argument("--spotlight-url", help="Optional URL for a featured worked example or study")
+    parser.add_argument("--spotlight-summary", help="Optional summary for a featured worked example or study")
     parser.add_argument("--cli-bin", type=Path, help="Path to clforge/clatterforge binary for live fixture demo")
     parser.add_argument("--out-dir", type=Path, help="Output folder (default: dist/press-kit/v<version>)")
     parser.add_argument("--skip-demo", action="store_true", help="Do not run CLI demo capture")
@@ -1449,6 +1524,9 @@ def resolve_config(args: argparse.Namespace) -> PressKitConfig:
     repo_url = (args.repo_url or file_data.get("repo_url") or DEFAULT_REPO_URL).rstrip("/")
     site_url = args.site_url or file_data.get("site_url") or DEFAULT_SITE_URL
     release_url = (args.release_url or file_data.get("release_url") or f"{repo_url}/releases/tag/v{version}")
+    spotlight_label = args.spotlight_label or file_data.get("spotlight_label")
+    spotlight_url = args.spotlight_url or file_data.get("spotlight_url")
+    spotlight_summary = args.spotlight_summary or file_data.get("spotlight_summary")
     return PressKitConfig(
         version=version,
         date=args.date,
@@ -1458,6 +1536,9 @@ def resolve_config(args: argparse.Namespace) -> PressKitConfig:
         repo_url=repo_url,
         site_url=site_url,
         release_url=release_url,
+        spotlight_label=spotlight_label,
+        spotlight_url=spotlight_url,
+        spotlight_summary=spotlight_summary,
     )
 
 

@@ -328,6 +328,51 @@ class PressKitTests(unittest.TestCase):
             self.assertIn(cfg.site_url, social[key])
             self.assertIn(cfg.release_url, social[key])
 
+    def test_spotlight_social_posts_include_all_links_within_limits(self):
+        cfg = module.PressKitConfig(
+            version="0.2.1",
+            date="2026-12-10",
+            headline="Unified CLI + 7,700-run MedGemma 2 local eval",
+            summary="Unified CLI paired with Worked Example 03 local benchmark.",
+            highlights=[
+                "Unified CLI (clatterforge, clforge, clatter) plus standalone archives",
+                "Digest-bound approvals, hybrid transport, and opt-in forge alias",
+                "Worked Example 03: 7,700 local Ollama inferences across medical Q&A benchmarks",
+                "18.0 pp MedCalc token-budget gap (research verification only)",
+            ],
+            repo_url="https://github.com/example/clatterforge",
+            site_url="https://example.github.io/clatterforge/",
+            release_url="https://github.com/example/clatterforge/releases/tag/v0.2.1",
+            spotlight_label="Worked Example 03: MedGemma 2 local eval",
+            spotlight_url="https://example.github.io/clatterforge/medgemma2-eval.html",
+            spotlight_summary=(
+                "Ten quantized Ollama models across 7,700 text-only runs; turning thinking OFF lifted "
+                "medgemma2:26b MedCalc accuracy +18.0 pp. Research verification only."
+            ),
+        )
+        social = module.build_social_posts(cfg)
+        self.assertLessEqual(len(social["x_single"]), 280)
+        self.assertIn(cfg.site_url, social["x_single"])
+        self.assertIn(cfg.spotlight_url, social["x_single"])
+        self.assertIn(cfg.release_url, social["x_single"])
+
+        for post in social["x_thread"]:
+            self.assertLessEqual(len(post), 280)
+        joined = "\n".join(social["x_thread"])
+        self.assertIn(cfg.site_url, joined)
+        self.assertIn(cfg.spotlight_url, joined)
+        self.assertIn(cfg.release_url, joined)
+
+        self.assertLessEqual(len(social["bsky_single"]), 300)
+        self.assertIn(cfg.site_url, social["bsky_single"])
+        self.assertIn(cfg.spotlight_url, social["bsky_single"])
+        self.assertIn(cfg.release_url, social["bsky_single"])
+
+        for key in ("linkedin", "hn_comment", "reddit", "discord"):
+            self.assertIn(cfg.site_url, social[key])
+            self.assertIn(cfg.spotlight_url, social[key])
+            self.assertIn(cfg.release_url, social[key])
+
     def test_renders_social_cards_when_pillow_available(self):
         try:
             from PIL import Image
