@@ -33,7 +33,7 @@ python scripts/release/build-press-kit.py \
   --site-url https://<owner>.github.io/clatterforge/
 ```
 
-Start from `scripts/release/press-kit.example.json` or pass `--headline`, `--summary`, and repeatable `--highlight` flags directly. On Windows CI/local shells, Pillow renders the cards and frames (`pip install pillow`) and `ffmpeg` encodes the `.mp4` and `.gif`. When replacing an existing bundle directory, pass `--overwrite` (only allowed on directories that already contain a press-kit `manifest.json`). Video generation fails closed when `ffmpeg` is missing or an encode fails unless `--skip-video` is passed, and `--skip-media` selects markdown-only generation.
+Start from `scripts/release/press-kit.example.json` or pass `--headline`, `--summary`, repeatable `--highlight` flags, and optional `--spotlight-label` / `--spotlight-url` / `--spotlight-summary` flags directly (when pairing a release announcement with a worked example or benchmark). On Windows CI/local shells, Pillow renders the cards and frames (`pip install pillow`) and `ffmpeg` encodes the `.mp4` and `.gif`. When replacing an existing bundle directory, pass `--overwrite` (only allowed on directories that already contain a press-kit `manifest.json`). Video generation fails closed when `ffmpeg` is missing or an encode fails unless `--skip-video` is passed, and `--skip-media` selects markdown-only generation.
 
 2. Visually inspect the rendered cards, terminal still, and video before posting:
    - Check `images/release-card-1280x640.png`, `images/release-card-square-1200x1200.png`, and `images/cli-walkthrough.png` for wrapping, alignment, and legibility.
