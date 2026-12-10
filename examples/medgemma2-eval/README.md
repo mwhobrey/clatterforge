@@ -23,13 +23,13 @@ From the repository root after pulling the Ollama models and building `clatterfo
 ```powershell
 cargo +1.90.0 build --release --locked
 python examples/medgemma2-eval/prepare_datasets.py
-python examples/medgemma2-eval/run_eval.py --thinking-ablation
+python examples/medgemma2-eval/run_eval.py --thinking-ablation --ablation-all-tracks
 python examples/medgemma2-eval/score_eval.py
 ```
 
 For a quick calibration smoke test (5 items per track):
 
 ```powershell
-python examples/medgemma2-eval/run_eval.py --limit 5 --thinking-ablation
-python examples/medgemma2-eval/score_eval.py
+python examples/medgemma2-eval/run_eval.py --limit 5 --thinking-ablation --ablation-all-tracks
+python examples/medgemma2-eval/score_eval.py --limit 5
 ```

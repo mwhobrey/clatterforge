@@ -15,7 +15,10 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-STRICT_MEDQA_RE = re.compile(
+STRICT_MEDQA_LINE_RE = re.compile(
+    r"^\s*FINAL_ANSWER\s*:\s*\(?([A-D])\)?\.?\s*$", re.IGNORECASE
+)
+SUBSTR_MEDQA_RE = re.compile(
     r"FINAL_ANSWER\s*:\s*\(?([A-D])\)?(?:\b|[.\s,)]|$)", re.IGNORECASE
 )
 FALLBACK_MEDQA_RE = re.compile(
@@ -24,7 +27,10 @@ FALLBACK_MEDQA_RE = re.compile(
 )
 LINE_LETTER_RE = re.compile(r"^\s*\(?([A-D])\)?[.)]?\s*$")
 
-STRICT_PUBMED_RE = re.compile(
+STRICT_PUBMED_LINE_RE = re.compile(
+    r"^\s*FINAL_ANSWER\s*:\s*(yes|no|maybe)\.?\s*$", re.IGNORECASE
+)
+SUBSTR_PUBMED_RE = re.compile(
     r"FINAL_ANSWER\s*:\s*(yes|no|maybe)\b", re.IGNORECASE
 )
 FALLBACK_PUBMED_RE = re.compile(
@@ -33,9 +39,22 @@ FALLBACK_PUBMED_RE = re.compile(
 )
 LINE_PUBMED_RE = re.compile(r"^\s*(yes|no|maybe)[.!?\s]*$", re.IGNORECASE)
 
-STRICT_LINE_RE = re.compile(r"FINAL_ANSWER\s*:\s*(.+)", re.IGNORECASE)
+STRICT_FINAL_LINE_RE = re.compile(r"^\s*FINAL_ANSWER\s*:\s*(.+?)\s*$", re.IGNORECASE)
+SUBSTR_FINAL_RE = re.compile(r"FINAL_ANSWER\s*:\s*(.+)", re.IGNORECASE)
 DATE_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b")
-NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+")
+STRICT_DATE_PAYLOAD_RE = re.compile(r"^\d{1,2}/\d{1,2}/\d{4}\.?$")
+WEEKS_DAYS_RE = re.compile(
+    r"(\d+)\s*(?:weeks?|wks?|w)\b(?:['\"]?\s*,?\s*(?:and\s+)?['\"]?(\d+)\s*(?:days?|d)\b)?",
+    re.IGNORECASE,
+)
+STRICT_WEEKS_DAYS_PAYLOAD_RE = re.compile(
+    r"^\(?['\"]?\d+\s*(?:weeks?|wks?|w)\b(?:\s*['\"]?\s*,?\s*(?:and\s+)?['\"]?\d+\s*(?:days?|d)\b)?['\"]?\)?\.?$",
+    re.IGNORECASE,
+)
+NUM_RE = re.compile(r"[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?")
+STRICT_NUM_PAYLOAD_RE = re.compile(
+    r"^[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?\.?$"
+)
 BOXED_RE = re.compile(r"\\boxed\{([^}]+)\}")
 
 
@@ -55,11 +74,10 @@ def exact_mcnemar_p(b: int, c: int) -> float:
     if n == 0:
         return 1.0
     m = min(b, c)
-    # Sum probabilities P(X <= m) under Binomial(n, 0.5), doubled.
-    total = 0.0
-    for i in range(0, m + 1):
-        total += math.comb(n, i) * (0.5 ** n)
-    return min(1.0, 2.0 * total)
+    # Sum exact integer binomial coefficients and scale in log-space to avoid float overflow.
+    total_int = sum(math.comb(n, i) for i in range(0, m + 1))
+    prob = math.exp(math.log(total_int) - n * math.log(2.0))
+    return min(1.0, 2.0 * prob)
 
 
 def median(values: list[float]) -> float | None:
@@ -80,39 +98,49 @@ def percentile(values: list[float], pct: float) -> float | None:
     return s[idx]
 
 
+def last_non_empty_line(text: str) -> str:
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
+
+
 def parse_medqa(text: str) -> tuple[str | None, str]:
-    matches = STRICT_MEDQA_RE.findall(text)
+    last_line = last_non_empty_line(text)
+    if last_line:
+        m_strict = STRICT_MEDQA_LINE_RE.match(last_line)
+        if m_strict:
+            return m_strict.group(1).upper(), "strict"
+    matches = SUBSTR_MEDQA_RE.findall(text)
     if matches:
-        return matches[-1].upper(), "strict"
+        return matches[-1].upper(), "fallback"
     fb = FALLBACK_MEDQA_RE.findall(text)
     if fb:
         return fb[-1].upper(), "fallback"
-    for line in reversed(text.splitlines()):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        m = LINE_LETTER_RE.match(stripped)
+    if last_line:
+        m = LINE_LETTER_RE.match(last_line)
         if m:
             return m.group(1).upper(), "fallback"
-        break
     return None, "unparseable"
 
 
 def parse_pubmedqa(text: str) -> tuple[str | None, str]:
-    matches = STRICT_PUBMED_RE.findall(text)
+    last_line = last_non_empty_line(text)
+    if last_line:
+        m_strict = STRICT_PUBMED_LINE_RE.match(last_line)
+        if m_strict:
+            return m_strict.group(1).lower(), "strict"
+    matches = SUBSTR_PUBMED_RE.findall(text)
     if matches:
-        return matches[-1].lower(), "strict"
+        return matches[-1].lower(), "fallback"
     fb = FALLBACK_PUBMED_RE.findall(text)
     if fb:
         return fb[-1].lower(), "fallback"
-    for line in reversed(text.splitlines()):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        m = LINE_PUBMED_RE.match(stripped)
+    if last_line:
+        m = LINE_PUBMED_RE.match(last_line)
         if m:
             return m.group(1).lower(), "fallback"
-        break
     return None, "unparseable"
 
 
@@ -128,6 +156,35 @@ def normalize_date(raw: str) -> str | None:
     return dt.strftime("%m/%d/%Y")
 
 
+def normalize_weeks_days(raw: str) -> tuple[int, int] | None:
+    m = WEEKS_DAYS_RE.search(raw)
+    if not m:
+        return None
+    weeks = int(m.group(1))
+    days = int(m.group(2)) if m.group(2) is not None else 0
+    total_days = weeks * 7 + days
+    return (total_days // 7, total_days % 7)
+
+
+def effective_medcalc_type(item: dict) -> str:
+    if item.get("effective_output_type"):
+        return str(item["effective_output_type"])
+    otype = item["output_type"]
+    gt = str(item["ground_truth_answer"])
+    if otype == "date" and "week" in gt.lower():
+        return "weeks_days"
+    if otype == "integer":
+        for val in (gt, str(item["lower_limit"]), str(item["upper_limit"])):
+            s = val.strip()
+            if "." in s:
+                return "decimal"
+            try:
+                int(s)
+            except ValueError:
+                return "decimal"
+    return otype
+
+
 def extract_number(raw: str) -> float | None:
     cleaned = raw.replace("−", "-")
     m = NUM_RE.search(cleaned)
@@ -139,31 +196,57 @@ def extract_number(raw: str) -> float | None:
         return None
 
 
+def _strict_payload_matches(payload: str, otype: str) -> bool:
+    cleaned = payload.strip().replace("−", "-")
+    if otype == "date":
+        return bool(STRICT_DATE_PAYLOAD_RE.match(cleaned))
+    if otype == "weeks_days":
+        return bool(STRICT_WEEKS_DAYS_PAYLOAD_RE.match(cleaned))
+    return bool(STRICT_NUM_PAYLOAD_RE.match(cleaned))
+
+
 def parse_and_score_medcalc(text: str, item: dict) -> tuple[str | None, str, bool]:
-    otype = item["output_type"]
+    otype = effective_medcalc_type(item)
     gt_raw = item["ground_truth_answer"]
 
-    strict_matches = STRICT_LINE_RE.findall(text)
-    candidate = strict_matches[-1].strip() if strict_matches else None
-    mode = "strict" if candidate is not None else "unparseable"
+    last_line = last_non_empty_line(text)
+    m_strict_line = STRICT_FINAL_LINE_RE.match(last_line) if last_line else None
+    candidate: str | None = None
+    mode = "unparseable"
+
+    if m_strict_line:
+        payload = m_strict_line.group(1).strip()
+        if _strict_payload_matches(payload, otype):
+            candidate = payload
+            mode = "strict"
 
     if candidate is None:
-        boxed = BOXED_RE.findall(text)
-        if boxed:
-            candidate = boxed[-1].strip()
+        substr_matches = SUBSTR_FINAL_RE.findall(text)
+        if substr_matches:
+            candidate = substr_matches[-1].strip()
             mode = "fallback"
         else:
-            tail = "\n".join(line for line in text.splitlines()[-4:] if line.strip())
-            if otype == "date":
-                d = normalize_date(tail) or normalize_date(text)
-                if d is not None:
-                    candidate = d
-                    mode = "fallback"
+            boxed = BOXED_RE.findall(text)
+            if boxed:
+                candidate = boxed[-1].strip()
+                mode = "fallback"
             else:
-                nums = NUM_RE.findall(tail.replace("−", "-"))
-                if nums:
-                    candidate = nums[-1]
-                    mode = "fallback"
+                tail = "\n".join(line for line in text.splitlines()[-4:] if line.strip())
+                if otype == "date":
+                    d = normalize_date(tail) or normalize_date(text)
+                    if d is not None:
+                        candidate = d
+                        mode = "fallback"
+                elif otype == "weeks_days":
+                    wd = normalize_weeks_days(tail) or normalize_weeks_days(text)
+                    if wd is not None:
+                        candidate = f"{wd[0]} weeks, {wd[1]} days"
+                        mode = "fallback"
+                else:
+                    nums = NUM_RE.findall(tail.replace("−", "-"))
+                    if nums:
+                        candidate = nums[-1]
+                        mode = "fallback"
 
     if candidate is None:
         return None, "unparseable", False
@@ -175,22 +258,28 @@ def parse_and_score_medcalc(text: str, item: dict) -> tuple[str | None, str, boo
             return candidate, mode if pred_date is not None else "unparseable", False
         return pred_date, mode, pred_date == gt_date
 
+    if otype == "weeks_days":
+        pred_wd = normalize_weeks_days(candidate)
+        gt_wd = normalize_weeks_days(gt_raw)
+        if pred_wd is None or gt_wd is None:
+            return candidate, mode if pred_wd is not None else "unparseable", False
+        return f"{pred_wd[0]} weeks, {pred_wd[1]} days", mode, pred_wd == gt_wd
+
     pred_num = extract_number(candidate)
     if pred_num is None:
         return candidate, "unparseable", False
 
+    lo_f = float(item["lower_limit"])
+    hi_f = float(item["upper_limit"])
+    in_bounds = (lo_f - 1e-9) <= pred_num <= (hi_f + 1e-9)
+
     if otype == "integer":
-        lo = int(float(item["lower_limit"]))
-        hi = int(float(item["upper_limit"]))
         is_int_like = abs(pred_num - round(pred_num)) < 1e-6
-        correct = is_int_like and (lo <= int(round(pred_num)) <= hi)
+        correct = is_int_like and in_bounds
         return str(int(round(pred_num)) if is_int_like else pred_num), mode, correct
 
     # decimal
-    lo_f = float(item["lower_limit"])
-    hi_f = float(item["upper_limit"])
-    correct = (lo_f - 1e-9) <= pred_num <= (hi_f + 1e-9)
-    return str(pred_num), mode, correct
+    return str(pred_num), mode, in_bounds
 
 
 def score_item(track: str, item: dict, receipt: dict) -> dict:
@@ -420,7 +509,7 @@ def main() -> None:
                 "a_only": a_only,
                 "b_only": b_only,
                 "both_wrong": both_wrong,
-                "mcnemar_p": round(exact_mcnemar_p(a_only, b_only), 6),
+                "mcnemar_p": exact_mcnemar_p(a_only, b_only),
             })
 
     summary_doc = {
@@ -480,10 +569,12 @@ def main() -> None:
             "|---|---|---|---:|---:|---:|",
         ])
         for p in paired:
+            mp = p["mcnemar_p"]
+            mp_str = f"{mp:.3e}" if 0 < mp < 1e-4 else f"{mp:.4g}"
             lines.append(
                 f"| `{p['track']}` | `{p['arm_a']}` ({p['acc_a']*100:.1f}%) "
                 f"| `{p['arm_b']}` ({p['acc_b']*100:.1f}%) "
-                f"| {p['delta_pp']:+.1f} | {p['a_only']} / {p['b_only']} | {p['mcnemar_p']:.4g} |"
+                f"| {p['delta_pp']:+.1f} | {p['a_only']} / {p['b_only']} | {mp_str} |"
             )
         lines.append("")
 

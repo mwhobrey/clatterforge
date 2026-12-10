@@ -7,6 +7,7 @@ per-item checkpointing/resume, and full receipt preservation.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import time
@@ -96,9 +97,14 @@ def build_messages(track: str, item: dict) -> list[dict]:
         )
         usr_txt = f"Question:\n{item['question']}\n\nOptions:\n{opts}"
     elif track == "medcalc":
-        otype = item["output_type"]
+        otype = item.get("effective_output_type") or item["output_type"]
         if otype == "date":
             fmt_hint = "a date in MM/DD/YYYY format (for example: FINAL_ANSWER: 09/11/2014)"
+        elif otype == "weeks_days":
+            fmt_hint = (
+                'weeks and days in the exact format "<W> weeks, <D> days" '
+                "(for example: FINAL_ANSWER: 17 weeks, 6 days)"
+            )
         elif otype == "integer":
             fmt_hint = "a single integer with no units (for example: FINAL_ANSWER: 3)"
         else:
@@ -143,6 +149,63 @@ def classify_create_failure(stderr_text: str) -> dict:
     return {"kind": kind, "diagnostic": stderr_text.strip()[:1000]}
 
 
+def request_fingerprint(request: dict, artifact_digest: str) -> str:
+    payload = {
+        "artifact_digest": artifact_digest,
+        "messages": request["messages"],
+        "tools": request["tools"],
+        "max_output_tokens": request["max_output_tokens"],
+        "temperature": request["temperature"],
+        "stop": request["stop"],
+        "reasoning": request["reasoning"],
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def validate_existing_meta(meta_path: Path, expected_meta: dict) -> None:
+    if not meta_path.is_file():
+        return
+    saved = json.loads(meta_path.read_text(encoding="utf-8"))
+    keys = (
+        "arm_id", "model", "artifact_digest", "configured_context_limit",
+        "max_output_tokens", "temperature", "reasoning_control", "reasoning", "stop",
+    )
+    mismatches = [k for k in keys if saved.get(k) != expected_meta.get(k)]
+    if mismatches:
+        raise RuntimeError(
+            f"Refusing to resume {expected_meta['arm_id']}: meta.json mismatch on {mismatches}. "
+            "Pass --overwrite or use a separate --out directory."
+        )
+
+
+def validate_existing_receipt(
+    receipt_path: Path,
+    arm: ArmSpec,
+    artifact_digest: str,
+    track: str,
+    item_id: str,
+    expected_prompt_digest: str,
+) -> None:
+    rec = json.loads(receipt_path.read_text(encoding="utf-8"))
+    if rec.get("arm_id") != arm.arm_id:
+        raise RuntimeError(f"Receipt mismatch in {receipt_path}: arm_id={rec.get('arm_id')!r}")
+    if rec.get("track") != track or rec.get("item_id") != item_id:
+        raise RuntimeError(f"Receipt mismatch in {receipt_path}: item/track mismatch")
+    if rec.get("artifact_digest") != artifact_digest:
+        raise RuntimeError(
+            f"Receipt digest mismatch in {receipt_path}: {rec.get('artifact_digest')} != {artifact_digest}"
+        )
+    if rec.get("temperature") is not None and rec.get("temperature") != arm.temperature:
+        raise RuntimeError(
+            f"Receipt temperature mismatch in {receipt_path}: {rec.get('temperature')} != {arm.temperature}"
+        )
+    if "prompt_digest" in rec and rec["prompt_digest"] != expected_prompt_digest:
+        raise RuntimeError(
+            f"Receipt prompt_digest mismatch in {receipt_path}: {rec['prompt_digest']} != {expected_prompt_digest}"
+        )
+
+
 def run_one_item(
     clatterforge: str,
     state_dir: Path,
@@ -153,6 +216,7 @@ def run_one_item(
     track: str,
     item: dict,
     deadline_ms: int,
+    prompt_digest: str | None = None,
 ) -> dict:
     request = {
         "schema_version": 1,
@@ -166,6 +230,8 @@ def run_one_item(
         "deadline_ms": deadline_ms,
         "reasoning": arm.reasoning,
     }
+    if prompt_digest is None:
+        prompt_digest = request_fingerprint(request, artifact_digest)
     tmp_req_path.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
 
     t0 = time.perf_counter()
@@ -194,6 +260,7 @@ def run_one_item(
             "arm_id": arm.arm_id,
             "track": track,
             "temperature": arm.temperature,
+            "prompt_digest": prompt_digest,
             "job_id": None,
             "revision": None,
             "status": "failed",
@@ -237,6 +304,7 @@ def run_one_item(
             "arm_id": arm.arm_id,
             "track": track,
             "temperature": arm.temperature,
+            "prompt_digest": prompt_digest,
             "job_id": result.get("id"),
             "revision": result.get("revision"),
             "status": result.get("status"),
@@ -257,6 +325,7 @@ def run_one_item(
         "arm_id": arm.arm_id,
         "track": track,
         "temperature": arm.temperature,
+        "prompt_digest": prompt_digest,
         "job_id": prepared.get("id"),
         "revision": prepared.get("revision"),
         "status": "failed",
@@ -406,7 +475,10 @@ def main() -> None:
             "ollama_capabilities": tag_info.get("capabilities", []),
             "ollama_show": show_cache[arm.model],
         }
-        (arm_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        meta_path = arm_dir / "meta.json"
+        if not args.overwrite:
+            validate_existing_meta(meta_path, meta)
+        meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
         arm_state_dir = state_root / arm.arm_id
         tmp_req_path = arm_dir / "_tmp_req.json"
@@ -420,7 +492,23 @@ def main() -> None:
             ran = skipped = failed = 0
             for idx, item in enumerate(items, start=1):
                 out_path = track_dir / f"{item['id']}.json"
+                expected_req = {
+                    "schema_version": 1,
+                    "messages": build_messages(track, item),
+                    "tools": "disabled",
+                    "require_tool": False,
+                    "require_tested": False,
+                    "max_output_tokens": arm.max_output_tokens,
+                    "temperature": arm.temperature,
+                    "stop": list(arm.stop),
+                    "deadline_ms": args.deadline_ms,
+                    "reasoning": arm.reasoning,
+                }
+                expected_prompt_digest = request_fingerprint(expected_req, digest)
                 if out_path.is_file() and not args.overwrite:
+                    validate_existing_receipt(
+                        out_path, arm, digest, track, item["id"], expected_prompt_digest
+                    )
                     skipped += 1
                     continue
                 try:
@@ -434,6 +522,7 @@ def main() -> None:
                         track,
                         item,
                         args.deadline_ms,
+                        prompt_digest=expected_prompt_digest,
                     )
                 except Exception as exc:
                     rec = {
@@ -441,6 +530,7 @@ def main() -> None:
                         "arm_id": arm.arm_id,
                         "track": track,
                         "temperature": arm.temperature,
+                        "prompt_digest": expected_prompt_digest,
                         "job_id": None,
                         "revision": None,
                         "status": "failed",

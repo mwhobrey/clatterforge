@@ -112,6 +112,22 @@ def prepare_medqa(raw_dir: Path, out_dir: Path, sample_n: int, seed: int, force:
     }
 
 
+def effective_medcalc_output_type(output_type: str, gt: str, lo: str, hi: str) -> str:
+    if output_type == "date" and "week" in gt.lower():
+        return "weeks_days"
+    if output_type == "integer":
+        for val in (gt, lo, hi):
+            s = val.strip()
+            if "." in s:
+                return "decimal"
+            try:
+                int(s)
+            except ValueError:
+                return "decimal"
+        return "integer"
+    return output_type
+
+
 def prepare_medcalc(raw_dir: Path, out_dir: Path, sample_n: int, seed: int, force: bool) -> dict:
     raw = fetch_bytes(MEDCALC_URL, raw_dir / "medcalc_test.csv", force=force)
     reader = csv.DictReader(io.StringIO(raw.decode("utf-8")))
@@ -126,12 +142,18 @@ def prepare_medcalc(raw_dir: Path, out_dir: Path, sample_n: int, seed: int, forc
 
     rows = []
     output_types = set()
+    effective_output_types = set()
     categories = defaultdict(int)
     for row in reader:
         row_num = str(row["Row Number"]).strip()
         output_type = str(row["Output Type"]).strip()
+        gt = str(row["Ground Truth Answer"]).strip()
+        lo = str(row["Lower Limit"]).strip()
+        hi = str(row["Upper Limit"]).strip()
+        eff_type = effective_medcalc_output_type(output_type, gt, lo, hi)
         category = str(row["Category"]).strip()
         output_types.add(output_type)
+        effective_output_types.add(eff_type)
         categories[category] += 1
         rows.append({
             "id": f"medcalc-{int(row_num):04d}" if row_num.isdigit() else f"medcalc-{row_num}",
@@ -140,12 +162,13 @@ def prepare_medcalc(raw_dir: Path, out_dir: Path, sample_n: int, seed: int, forc
             "calculator_name": str(row["Calculator Name"]).strip(),
             "category": category,
             "output_type": output_type,
+            "effective_output_type": eff_type,
             "note_id": str(row.get("Note ID", "")).strip(),
             "patient_note": row["Patient Note"],
             "question": row["Question"],
-            "ground_truth_answer": str(row["Ground Truth Answer"]).strip(),
-            "lower_limit": str(row["Lower Limit"]).strip(),
-            "upper_limit": str(row["Upper Limit"]).strip(),
+            "ground_truth_answer": gt,
+            "lower_limit": lo,
+            "upper_limit": hi,
         })
     assert len(rows) > 0, "MedCalc rows empty"
 
@@ -171,12 +194,22 @@ def prepare_medcalc(raw_dir: Path, out_dir: Path, sample_n: int, seed: int, forc
         if take < len(bucket):
             remainders.append((exact - take, key, bucket[take:]))
 
-    # Adjust to hit exact target size.
+    # Adjust to hit exact target size using largest-remainder allocation across strata.
     if len(selected) < target:
-        pool = []
-        for _, _, rest in sorted(remainders, key=lambda x: (-x[0], x[1])):
-            pool.extend(rest)
-        selected.extend(pool[: target - len(selected)])
+        ordered = sorted(remainders, key=lambda x: (-x[0], x[1]))
+        cursor = {key: 0 for _, key, _ in ordered}
+        while len(selected) < target:
+            progressed = False
+            for _, key, rest in ordered:
+                pos = cursor[key]
+                if pos < len(rest):
+                    selected.append(rest[pos])
+                    cursor[key] = pos + 1
+                    progressed = True
+                    if len(selected) == target:
+                        break
+            if not progressed:
+                break
     elif len(selected) > target:
         rng.shuffle(selected)
         selected = selected[:target]
@@ -191,6 +224,7 @@ def prepare_medcalc(raw_dir: Path, out_dir: Path, sample_n: int, seed: int, forc
         "raw_sha256": sha256_bytes(raw),
         "full_count": len(rows),
         "output_types": sorted(output_types),
+        "effective_output_types": sorted(effective_output_types),
         "categories": dict(sorted(categories.items())),
         "full_file": full_path.name,
         "full_sha256": full_sha,

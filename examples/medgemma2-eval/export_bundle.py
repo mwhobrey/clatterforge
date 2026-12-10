@@ -14,7 +14,6 @@ import argparse
 import hashlib
 import importlib.util
 import json
-import os
 import re
 import zipfile
 from pathlib import Path
@@ -34,17 +33,18 @@ def load_privacy_checker():
 
 
 def sanitize_text(text: str, state_root: Path) -> str:
-    replacements = [
-        (str(REPO_ROOT), "<checkout>"),
-        (str(REPO_ROOT).replace("\\", "/"), "<checkout>"),
+    pairs = [
         (str(state_root), "<state>"),
         (str(state_root).replace("\\", "/"), "<state>"),
+        (str(REPO_ROOT), "<checkout>"),
+        (str(REPO_ROOT).replace("\\", "/"), "<checkout>"),
         (str(Path.home()), "<home>"),
         (str(Path.home()).replace("\\", "/"), "<home>"),
     ]
-    user = os.environ.get("USERNAME") or os.environ.get("USER") or ""
+    # Replace longest prefixes first so nested state paths map to <state> before <checkout>.
+    pairs.sort(key=lambda item: len(item[0]), reverse=True)
     out = text
-    for src, dst in replacements:
+    for src, dst in pairs:
         if src:
             out = out.replace(src, dst)
     # Catch any remaining Windows/POSIX user home prefixes.
@@ -53,9 +53,17 @@ def sanitize_text(text: str, state_root: Path) -> str:
         "<home>",
         out,
     )
-    if user and len(user) >= 3:
-        out = re.sub(rf"\b{re.escape(user)}\b", "<user>", out, flags=re.IGNORECASE)
     return out
+
+
+def sanitize_value(obj, state_root: Path):
+    if isinstance(obj, str):
+        return sanitize_text(obj, state_root)
+    if isinstance(obj, list):
+        return [sanitize_value(item, state_root) for item in obj]
+    if isinstance(obj, dict):
+        return {k: sanitize_value(v, state_root) for k, v in obj.items()}
+    return obj
 
 
 def sha256_file(path: Path) -> str:
@@ -81,26 +89,29 @@ def compact_receipts_jsonl(
                 rec = json.loads(p.read_text(encoding="utf-8"))
                 iid = rec["item_id"]
                 sc = scored_track.get(iid, {})
-                compact = {
-                    "item_id": iid,
-                    "arm_id": arm_id,
-                    "track": track,
-                    "temperature": rec.get("temperature"),
-                    "status": rec.get("status"),
-                    "request_digest": rec.get("request_digest"),
-                    "artifact_digest": rec.get("artifact_digest"),
-                    "resolved_model": rec.get("resolved_model"),
-                    "reasoning": rec.get("reasoning"),
-                    "reasoning_bytes": rec.get("reasoning_bytes"),
-                    "client_duration_ms": rec.get("client_duration_ms"),
-                    "usage": rec.get("usage"),
-                    "terminal_events": rec.get("terminal_events"),
-                    "failure": rec.get("failure"),
-                    "parsed_answer": sc.get("parsed_answer"),
-                    "parse_mode": sc.get("parse_mode"),
-                    "correct": sc.get("correct"),
-                    "answer": sanitize_text(rec.get("answer") or "", state_root),
-                }
+                compact = sanitize_value(
+                    {
+                        "item_id": iid,
+                        "arm_id": arm_id,
+                        "track": track,
+                        "temperature": rec.get("temperature"),
+                        "status": rec.get("status"),
+                        "request_digest": rec.get("request_digest"),
+                        "artifact_digest": rec.get("artifact_digest"),
+                        "resolved_model": rec.get("resolved_model"),
+                        "reasoning": rec.get("reasoning"),
+                        "reasoning_bytes": rec.get("reasoning_bytes"),
+                        "client_duration_ms": rec.get("client_duration_ms"),
+                        "usage": rec.get("usage"),
+                        "terminal_events": rec.get("terminal_events"),
+                        "failure": rec.get("failure"),
+                        "parsed_answer": sc.get("parsed_answer"),
+                        "parse_mode": sc.get("parse_mode"),
+                        "correct": sc.get("correct"),
+                        "answer": rec.get("answer") or "",
+                    },
+                    state_root,
+                )
                 lines.append(json.dumps(compact, ensure_ascii=False))
             if lines:
                 rel = f"receipts/{arm_id}/{track}.jsonl"
@@ -130,7 +141,7 @@ def build_readme_txt(summary: dict, manifest: dict) -> str:
         "",
         "Quick re-run (from source checkout or extracted archive):",
         "  python prepare_datasets.py --out ./datasets",
-        "  python run_eval.py --clatterforge /path/to/clatterforge --datasets ./datasets --out ./runs",
+        "  python run_eval.py --clatterforge /path/to/clatterforge --datasets ./datasets --out ./runs --thinking-ablation --ablation-all-tracks",
         "  python score_eval.py --datasets ./datasets --runs ./runs --out ./results",
         "",
         "Frozen dataset manifest checksums:",
@@ -189,19 +200,24 @@ def main() -> None:
     for script_name in ("prepare_datasets.py", "run_eval.py", "score_eval.py", "export_bundle.py", "README.md"):
         p = HERE / script_name
         if p.is_file():
-            zip_members[script_name] = sanitize_text(p.read_text(encoding="utf-8"), state_root).encode("utf-8")
+            zip_members[script_name] = p.read_bytes()
 
-    zip_members["datasets/manifest.json"] = json.dumps(manifest, indent=2).encode("utf-8") + b"\n"
-    zip_members["results/summary.json"] = sanitize_text(json.dumps(summary, indent=2) + "\n", state_root).encode("utf-8")
+    zip_members["datasets/manifest.json"] = (
+        json.dumps(sanitize_value(manifest, state_root), indent=2) + "\n"
+    ).encode("utf-8")
+    zip_members["results/summary.json"] = (
+        json.dumps(sanitize_value(summary, state_root), indent=2) + "\n"
+    ).encode("utf-8")
     zip_members["results/REPORT.md"] = sanitize_text(report_md, state_root).encode("utf-8")
 
-    # Sanitized Clatterforge configs & arm metadata.
+    # Sanitized Clatterforge configs & arm metadata (decode JSON first so Windows escapes normalize).
     for arm_dir in sorted(p for p in runs_dir.iterdir() if p.is_dir()):
         for fn in ("config.json", "meta.json"):
             fp = arm_dir / fn
             if fp.is_file():
-                zip_members[f"configs/{arm_dir.name}/{fn}"] = sanitize_text(
-                    fp.read_text(encoding="utf-8"), state_root
+                decoded = json.loads(fp.read_text(encoding="utf-8"))
+                zip_members[f"configs/{arm_dir.name}/{fn}"] = (
+                    json.dumps(sanitize_value(decoded, state_root), indent=2) + "\n"
                 ).encode("utf-8")
 
     zip_members.update(compact_receipts_jsonl(runs_dir, scored_items, state_root))
