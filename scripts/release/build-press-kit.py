@@ -1046,6 +1046,21 @@ def clip_words(text: str, max_len: int) -> str:
     return cut + "..."
 
 
+def _fit_post_with_links(prefix_text: str, links_block: str, limit: int, label: str) -> str:
+    avail = limit - 1 - len(links_block)
+    if avail < 12:
+        raise ValueError(
+            f"{label} link block ({len(links_block)} chars) leaves {avail} chars within the "
+            f"{limit}-char budget; provide shorter public URLs"
+        )
+    candidate = f"{clip_words(prefix_text, avail)}\n{links_block}"
+    if len(candidate) > limit:
+        raise ValueError(
+            f"{label} exceeds {limit}-char budget ({len(candidate)} chars); provide shorter public URLs"
+        )
+    return candidate
+
+
 def build_social_posts(cfg: PressKitConfig) -> dict[str, Any]:
     url = cfg.release_url
     site = cfg.site_url
@@ -1063,10 +1078,21 @@ def build_social_posts(cfg: PressKitConfig) -> dict[str, Any]:
             f"{x_links}"
         )
         if len(x_single) > 280:
-            avail = max(20, 279 - len(x_links))
-            x_single = f"{clip_words(f'Clatterforge v{cfg.version}: {cfg.headline}', avail)}\n{x_links}"
+            x_single = _fit_post_with_links(
+                f"Clatterforge v{cfg.version}: {cfg.headline}",
+                x_links,
+                280,
+                "X single announcement",
+            )
 
-        spot_body_avail = max(40, 273 - len(spot_url))
+        spot_prefix = "3/4 "
+        spot_suffix = f"\n\n{spot_url}"
+        spot_body_avail = 280 - len(spot_prefix) - len(spot_suffix)
+        if spot_body_avail < 12:
+            raise ValueError(
+                f"X thread spotlight URL ({len(spot_url)} chars) leaves {spot_body_avail} chars "
+                f"within the 280-char budget; provide a shorter URL"
+            )
         spot_blurb = clip_words(f"{spot_label}: {spot_summary}", spot_body_avail)
         x_thread = [
             (
@@ -1079,7 +1105,7 @@ def build_social_posts(cfg: PressKitConfig) -> dict[str, Any]:
                 f"- {clip_words(h0, 108)}\n"
                 f"- {clip_words(h1, 108)}"
             ),
-            f"3/4 {spot_blurb}\n\n{spot_url}",
+            f"{spot_prefix}{spot_blurb}{spot_suffix}",
             (
                 f"4/4 Guardrails: digest-bound scope, owned process trees & independent verification.\n\n"
                 f"Site: {site}\n"
@@ -1093,8 +1119,12 @@ def build_social_posts(cfg: PressKitConfig) -> dict[str, Any]:
             f"{x_links}"
         )
         if len(bsky_single) > 300:
-            avail = max(20, 299 - len(x_links))
-            bsky_single = f"{clip_words(f'Clatterforge v{cfg.version} — {cfg.headline}', avail)}\n{x_links}"
+            bsky_single = _fit_post_with_links(
+                f"Clatterforge v{cfg.version} — {cfg.headline}",
+                x_links,
+                300,
+                "Bluesky single announcement",
+            )
 
         spotlight_block_text = f"{spot_label}:\n{spot_summary}\nRead the full benchmark: {spot_url}\n\n"
         spotlight_block_md = f"**{spot_label}:** {spot_summary}\n\n"
@@ -1107,8 +1137,12 @@ def build_social_posts(cfg: PressKitConfig) -> dict[str, Any]:
             f"{x_links}"
         )
         if len(x_single) > 280:
-            avail = max(24, 279 - len(x_links))
-            x_single = f"{clip_words(f'Clatterforge v{cfg.version}: {cfg.headline}', avail)}\n{x_links}"
+            x_single = _fit_post_with_links(
+                f"Clatterforge v{cfg.version}: {cfg.headline}",
+                x_links,
+                280,
+                "X single announcement",
+            )
 
         x_thread = [
             (
@@ -1140,8 +1174,12 @@ def build_social_posts(cfg: PressKitConfig) -> dict[str, Any]:
             f"{x_links}"
         )
         if len(bsky_single) > 300:
-            avail = max(24, 299 - len(x_links))
-            bsky_single = f"{clip_words(f'Clatterforge v{cfg.version} — {cfg.headline}', avail)}\n{x_links}"
+            bsky_single = _fit_post_with_links(
+                f"Clatterforge v{cfg.version} — {cfg.headline}",
+                x_links,
+                300,
+                "Bluesky single announcement",
+            )
 
         spotlight_block_text = ""
         spotlight_block_md = ""
@@ -1201,6 +1239,14 @@ def build_social_posts(cfg: PressKitConfig) -> dict[str, Any]:
         f"{spotlight_discord_line}"
         f"Downloads: {url}"
     )
+
+    if len(x_single) > 280:
+        raise ValueError(f"X single announcement exceeds 280-char limit ({len(x_single)} chars)")
+    for idx, entry in enumerate(x_thread, 1):
+        if len(entry) > 280:
+            raise ValueError(f"X thread post {idx}/4 exceeds 280-char limit ({len(entry)} chars)")
+    if len(bsky_single) > 300:
+        raise ValueError(f"Bluesky single announcement exceeds 300-char limit ({len(bsky_single)} chars)")
 
     return {
         "x_single": x_single,
