@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Worked example: MedGemma 2 local verification benchmark | Clatterforge</title>
+<meta name="description" content="Reproducible local benchmark of MedGemma 2 against medical and non-medical open-weight models in Ollama via Clatterforge Direct Inference: MedQA, MedCalc-Bench v1.2, PubMedQA, and thinking-mode ablations.">
+<meta name="theme-color" content="#0C1118">
+<link rel="canonical" href="{{SITE}}medgemma2-eval.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Clatterforge">
+<meta property="og:title" content="Bounded verification across 7,700 local medical inferences.">
+<meta property="og:description" content="MedGemma 2 (26B MoE &amp; E4B) vs. Gemma 4, MedGemma 1, Qwen 3.8, GPT-OSS, MedLlama2, and Meditron-7B on MedQA, MedCalc-Bench v1.2, and PubMedQA with pinned SHA-256 digests.">
+<meta property="og:url" content="{{SITE}}medgemma2-eval.html">
+<meta property="og:image" content="{{SITE}}social.png">
+<meta property="og:image:alt" content="Clatterforge: Control the chaos.">
+<meta name="twitter:card" content="summary_large_image">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="mark.svg" type="image/svg+xml">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="sheet">
+  <header class="masthead">
+    <a class="brand" href="index.html" aria-label="Clatterforge home"><img src="mark.svg" alt="" width="30" height="30"><span class="brand-name">Clatterforge</span></a>
+    <nav aria-label="Sections">
+      <a href="index.html">Overview</a>
+      <a href="examples.html">Example 01</a>
+      <a href="adversarial-verifier.html">Example 02</a>
+      <a href="#results">Results</a>
+      <a href="#ablation">Thinking ablation</a>
+      <a href="#provenance">Provenance</a>
+      <a href="#downloads">Downloads</a>
+      <a href="{{REPO}}" class="nav-src">Source</a>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="case-intro">
+      <nav class="case-switch" aria-label="Worked examples">
+        <a href="examples.html">01 / Acceptance protection</a>
+        <a href="adversarial-verifier.html">02 / Adversarial verifier (re-runnable)</a>
+        <a href="medgemma2-eval.html" aria-current="page">03 / MedGemma 2 local eval</a>
+      </nav>
+      <p class="hero-pre">Worked example 03 / Digest-pinned local model benchmark (7,700 runs)</p>
+      <h1>Separate process completion<br>from reasoning accuracy.</h1>
+      <p class="case-lede">Ten quantized local Ollama models (5 medical, 5 general) plus four thinking-OFF ablations run through Clatterforge Direct Inference across MedQA (<code>n=200</code>), MedCalc-Bench v1.2 (<code>n=150</code>), and PubMedQA (<code>n=200</code>).</p>
+      <div class="cta">
+        <a class="btn btn-primary" href="#rerun">Re-run locally</a>
+        <a class="btn btn-line" href="downloads/medgemma2-eval/evidence.zip" download>Download evidence pack</a>
+      </div>
+      <p class="case-boundary">Text-only local quantized evaluation &middot; Windows / Rust 1.90.0 / Python 3.12 / RTX 5090 (32 GiB VRAM) &middot; December 9&ndash;10, 2026<br>Every inference ran sequentially through <code>clatterforge inference-create</code> and <code>inference-run</code> with pinned SHA-256 weight digests, <code>tools: disabled</code>, and a <code>4,096</code>-token output budget (<code>512</code> for legacy 7B Llama 2 models). <strong>Explicitly excluded:</strong> 2D/3D imaging, video, audio (<code>direct v1</code> enforces text-only), and multi-turn FHIR/SQL tool loops. Research verification only &mdash; not clinical or diagnostic validation. MedGemma weights remain subject to Google&rsquo;s HAI-DEF Terms of Use.</p>
+    </section>
+
+    <section class="part" id="results">
+      <header class="part-head">
+        <p class="part-no">Inspection 01</p>
+        <h2>Three tracks, ten models, and budget reality.</h2>
+        <p class="part-sub">Seeded deterministic samples (<code>seed=20261209</code>) from <code>GBaker/MedQA-USMLE-4-options</code> (200 of 1,273), <code>ncbi/MedCalc-Bench-v1.2</code> (150 stratified of 1,100), and <code>qiaojin/PubMedQA</code> (200 of 500). Failed or unparseable jobs count as incorrect in end-to-end accuracy.</p>
+      </header>
+      <div class="case-results">
+        <div>
+          <p class="case-state">MedQA top local accuracy</p>
+          <p class="case-count case-pass">95.5% <span><code>qwen3.8:27b</code> (200/200 completed)</span></p>
+          <p><code>medgemma2:26b</code> scored <code>90.5%</code> (thinking OFF, 199/200) and <code>88.5%</code> (thinking ON, 186/200) vs. base <code>gemma4:26b</code> at <code>91.0%</code> (thinking OFF) and <code>81.0%</code> (thinking ON).</p>
+        </div>
+        <div>
+          <p class="case-state">Token-budget starvation gap</p>
+          <p class="case-count">+17.3 pp <span><code>medgemma2:26b</code> MedCalc (thinking OFF vs. ON)</span></p>
+          <p>Without a calculator tool, thinking-ON models burned all <code>4,096</code> tokens attempting manual fractional exponents on <code>45&ndash;62%</code> of MedCalc items, turning <code>78.0%</code> conditional accuracy into <code>42.7%</code> end-to-end.</p>
+        </div>
+      </div>
+
+      <div class="case-prose">
+        <h3>Track 1: MedQA USMLE 4-options (n=200)</h3>
+      </div>
+      <table class="routing" aria-label="MedQA USMLE 4-options results across 14 arms">
+        <thead>
+          <tr><th scope="col">No.</th><th scope="col">Arm</th><th scope="col">Completed</th><th scope="col">Strict</th><th scope="col">End-to-end (95% CI)</th><th scope="col">If completed</th><th scope="col">Med ms</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="op">01</td><th scope="row"><code>qwen3.8-27b</code> (non-med, default medium)</th><td data-label="Completed"><code>200/200</code></td><td data-label="Strict"><code>200/200</code></td><td data-label="End-to-end"><strong>95.5%</strong> (91.7&ndash;97.6%)</td><td data-label="If completed"><code>95.5%</code></td><td data-label="Med ms">4,937.5</td></tr>
+          <tr><td class="op">02</td><th scope="row"><code>gemma4-31b</code> (non-med, think ON)</th><td data-label="Completed"><code>195/200</code></td><td data-label="Strict"><code>195/195</code></td><td data-label="End-to-end"><strong>93.0%</strong> (88.6&ndash;95.8%)</td><td data-label="If completed"><code>95.4%</code></td><td data-label="Med ms">6,777.0</td></tr>
+          <tr><td class="op">03</td><th scope="row"><code>gemma4-26b-nothink</code> (non-med, think OFF)</th><td data-label="Completed"><code>199/200</code></td><td data-label="Strict"><code>199/199</code></td><td data-label="End-to-end"><strong>91.0%</strong> (86.2&ndash;94.2%)</td><td data-label="If completed"><code>91.5%</code></td><td data-label="Med ms">1,225.0</td></tr>
+          <tr><td class="op">04</td><th scope="row"><code>medgemma2-26b-nothink</code> (med, think OFF)</th><td data-label="Completed"><code>199/200</code></td><td data-label="Strict"><code>199/199</code></td><td data-label="End-to-end"><strong>90.5%</strong> (85.6&ndash;93.8%)</td><td data-label="If completed"><code>91.0%</code></td><td data-label="Med ms">1,476.0</td></tr>
+          <tr><td class="op">05</td><th scope="row"><code>medgemma2-26b</code> (med, think ON)</th><td data-label="Completed"><code>186/200</code></td><td data-label="Strict"><code>185/186</code></td><td data-label="End-to-end"><strong>88.5%</strong> (83.3&ndash;92.2%)</td><td data-label="If completed"><code>95.2%</code></td><td data-label="Med ms">5,466.5</td></tr>
+          <tr><td class="op">06</td><th scope="row"><code>medgemma-27b</code> (med v1, non-thinking)</th><td data-label="Completed"><code>199/200</code></td><td data-label="Strict"><code>199/199</code></td><td data-label="End-to-end"><strong>87.5%</strong> (82.2&ndash;91.4%)</td><td data-label="If completed"><code>87.9%</code></td><td data-label="Med ms">5,043.0</td></tr>
+          <tr><td class="op">07</td><th scope="row"><code>gpt-oss-20b</code> (non-med, default medium)</th><td data-label="Completed"><code>200/200</code></td><td data-label="Strict"><code>198/200</code></td><td data-label="End-to-end"><strong>85.5%</strong> (80.0&ndash;89.7%)</td><td data-label="If completed"><code>85.5%</code></td><td data-label="Med ms">1,253.0</td></tr>
+          <tr><td class="op">08</td><th scope="row"><code>gemma4-26b</code> (non-med, think ON)</th><td data-label="Completed"><code>165/200</code></td><td data-label="Strict"><code>165/165</code></td><td data-label="End-to-end"><strong>81.0%</strong> (75.0&ndash;85.8%)</td><td data-label="If completed"><code>98.2%</code></td><td data-label="Med ms">5,256.0</td></tr>
+          <tr><td class="op">09</td><th scope="row"><code>medgemma2-e4b-nothink</code> (med, think OFF)</th><td data-label="Completed"><code>194/200</code></td><td data-label="Strict"><code>194/194</code></td><td data-label="End-to-end"><strong>79.5%</strong> (73.4&ndash;84.5%)</td><td data-label="If completed"><code>82.0%</code></td><td data-label="Med ms">1,652.0</td></tr>
+          <tr><td class="op">10</td><th scope="row"><code>gemma4-latest</code> (non-med E4B, think ON)</th><td data-label="Completed"><code>200/200</code></td><td data-label="Strict"><code>200/200</code></td><td data-label="End-to-end"><strong>77.5%</strong> (71.2&ndash;82.7%)</td><td data-label="If completed"><code>77.5%</code></td><td data-label="Med ms">4,311.0</td></tr>
+          <tr><td class="op">11</td><th scope="row"><code>gemma4-latest-nothink</code> (non-med E4B, think OFF)</th><td data-label="Completed"><code>200/200</code></td><td data-label="Strict"><code>200/200</code></td><td data-label="End-to-end"><strong>72.5%</strong> (65.9&ndash;78.2%)</td><td data-label="If completed"><code>72.5%</code></td><td data-label="Med ms">1,902.0</td></tr>
+          <tr><td class="op">12</td><th scope="row"><code>medgemma2-e4b</code> (med, think ON)</th><td data-label="Completed"><code>142/200</code></td><td data-label="Strict"><code>142/142</code></td><td data-label="End-to-end"><strong>65.0%</strong> (58.2&ndash;71.3%)</td><td data-label="If completed"><code>91.5%</code></td><td data-label="Med ms">8,918.5</td></tr>
+          <tr><td class="op">13</td><th scope="row"><code>medllama2</code> (med Llama 2 7B)</th><td data-label="Completed"><code>195/200</code></td><td data-label="Strict"><code>87/195</code></td><td data-label="End-to-end"><strong>31.5%</strong> (25.5&ndash;38.2%)</td><td data-label="If completed"><code>32.3%</code></td><td data-label="Med ms">480.0</td></tr>
+          <tr><td class="op">14</td><th scope="row"><code>meditron-7b</code> (med Llama 2 7B)</th><td data-label="Completed"><code>172/200</code></td><td data-label="Strict"><code>0/172</code></td><td data-label="End-to-end"><strong>0.0%</strong> (0.0&ndash;1.9%)</td><td data-label="If completed"><code>0.0%</code></td><td data-label="Med ms">1,105.0</td></tr>
+        </tbody>
+      </table>
+
+      <div class="case-prose">
+        <h3>Track 2: MedCalc-Bench v1.2 (n=150, tool-free)</h3>
+        <p>Google&rsquo;s published MedCalc-Bench numbers used Python code execution. Here Clatterforge ran every model with <code>tools: disabled</code> to measure pure arithmetic and formula recall under a <code>4,096</code>-token cap.</p>
+      </div>
+      <table class="routing" aria-label="MedCalc-Bench v1.2 results across 14 arms">
+        <thead>
+          <tr><th scope="col">No.</th><th scope="col">Arm</th><th scope="col">Completed</th><th scope="col">Strict</th><th scope="col">End-to-end (95% CI)</th><th scope="col">If completed</th><th scope="col">Med ms</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="op">01</td><th scope="row"><code>qwen3.8-27b</code> (non-med, default medium)</th><td data-label="Completed"><code>148/150</code></td><td data-label="Strict"><code>145/148</code></td><td data-label="End-to-end"><strong>70.7%</strong> (62.9&ndash;77.4%)</td><td data-label="If completed"><code>71.6%</code></td><td data-label="Med ms">4,795.0</td></tr>
+          <tr><td class="op">02</td><th scope="row"><code>medgemma2-26b-nothink</code> (med, think OFF)</th><td data-label="Completed"><code>149/150</code></td><td data-label="Strict"><code>146/149</code></td><td data-label="End-to-end"><strong>60.0%</strong> (52.0&ndash;67.5%)</td><td data-label="If completed"><code>60.4%</code></td><td data-label="Med ms">1,544.0</td></tr>
+          <tr><td class="op">03</td><th scope="row"><code>gemma4-26b-nothink</code> (non-med, think OFF)</th><td data-label="Completed"><code>146/150</code></td><td data-label="Strict"><code>143/146</code></td><td data-label="End-to-end"><strong>58.0%</strong> (50.0&ndash;65.6%)</td><td data-label="If completed"><code>59.6%</code></td><td data-label="Med ms">1,306.5</td></tr>
+          <tr><td class="op">04</td><th scope="row"><code>gemma4-31b</code> (non-med, think ON)</th><td data-label="Completed"><code>121/150</code></td><td data-label="Strict"><code>119/121</code></td><td data-label="End-to-end"><strong>52.0%</strong> (44.1&ndash;59.8%)</td><td data-label="If completed"><code>64.5%</code></td><td data-label="Med ms">13,507.0</td></tr>
+          <tr><td class="op">05</td><th scope="row"><code>gpt-oss-20b</code> (non-med, default medium)</th><td data-label="Completed"><code>150/150</code></td><td data-label="Strict"><code>146/150</code></td><td data-label="End-to-end"><strong>49.3%</strong> (41.4&ndash;57.2%)</td><td data-label="If completed"><code>49.3%</code></td><td data-label="Med ms">1,745.5</td></tr>
+          <tr><td class="op">06</td><th scope="row"><code>medgemma-27b</code> (med v1, non-thinking)</th><td data-label="Completed"><code>139/150</code></td><td data-label="Strict"><code>136/139</code></td><td data-label="End-to-end"><strong>42.7%</strong> (35.0&ndash;50.7%)</td><td data-label="If completed"><code>46.0%</code></td><td data-label="Med ms">6,016.0</td></tr>
+          <tr><td class="op">07</td><th scope="row"><code>medgemma2-26b</code> (med, think ON)</th><td data-label="Completed"><code>82/150</code></td><td data-label="Strict"><code>82/82</code></td><td data-label="End-to-end"><strong>42.7%</strong> (35.0&ndash;50.7%)</td><td data-label="If completed"><code>78.0%</code></td><td data-label="Med ms">9,873.5</td></tr>
+          <tr><td class="op">08</td><th scope="row"><code>medgemma2-e4b-nothink</code> (med, think OFF)</th><td data-label="Completed"><code>126/150</code></td><td data-label="Strict"><code>123/126</code></td><td data-label="End-to-end"><strong>36.0%</strong> (28.8&ndash;43.9%)</td><td data-label="If completed"><code>42.9%</code></td><td data-label="Med ms">1,919.0</td></tr>
+          <tr><td class="op">09</td><th scope="row"><code>gemma4-26b</code> (non-med, think ON)</th><td data-label="Completed"><code>57/150</code></td><td data-label="Strict"><code>55/57</code></td><td data-label="End-to-end"><strong>33.3%</strong> (26.3&ndash;41.2%)</td><td data-label="If completed"><code>87.7%</code></td><td data-label="Med ms">6,530.0</td></tr>
+          <tr><td class="op">10</td><th scope="row"><code>medgemma2-e4b</code> (med, think ON)</th><td data-label="Completed"><code>59/150</code></td><td data-label="Strict"><code>57/59</code></td><td data-label="End-to-end"><strong>30.0%</strong> (23.2&ndash;37.8%)</td><td data-label="If completed"><code>76.3%</code></td><td data-label="Med ms">11,451.0</td></tr>
+          <tr><td class="op">11</td><th scope="row"><code>gemma4-latest</code> (non-med E4B, think ON)</th><td data-label="Completed"><code>150/150</code></td><td data-label="Strict"><code>150/150</code></td><td data-label="End-to-end"><strong>29.3%</strong> (22.6&ndash;37.1%)</td><td data-label="If completed"><code>29.3%</code></td><td data-label="Med ms">4,426.0</td></tr>
+          <tr><td class="op">12</td><th scope="row"><code>gemma4-latest-nothink</code> (non-med E4B, think OFF)</th><td data-label="Completed"><code>150/150</code></td><td data-label="Strict"><code>147/150</code></td><td data-label="End-to-end"><strong>26.0%</strong> (19.6&ndash;33.6%)</td><td data-label="If completed"><code>26.0%</code></td><td data-label="Med ms">1,481.0</td></tr>
+          <tr><td class="op">13</td><th scope="row"><code>medllama2</code> (med Llama 2 7B, 96 overflow)</th><td data-label="Completed"><code>54/150</code></td><td data-label="Strict"><code>51/54</code></td><td data-label="End-to-end"><strong>4.7%</strong> (2.3&ndash;9.3%)</td><td data-label="If completed"><code>13.0%</code></td><td data-label="Med ms">337.0</td></tr>
+          <tr><td class="op">14</td><th scope="row"><code>meditron-7b</code> (med Llama 2 7B, 96 overflow)</th><td data-label="Completed"><code>48/150</code></td><td data-label="Strict"><code>0/48</code></td><td data-label="End-to-end"><strong>2.0%</strong> (0.7&ndash;5.7%)</td><td data-label="If completed"><code>6.2%</code></td><td data-label="Med ms">438.5</td></tr>
+        </tbody>
+      </table>
+
+      <div class="case-prose">
+        <h3>Track 3: PubMedQA (n=200)</h3>
+      </div>
+      <table class="routing" aria-label="PubMedQA results across 14 arms">
+        <thead>
+          <tr><th scope="col">No.</th><th scope="col">Arm</th><th scope="col">Completed</th><th scope="col">Strict</th><th scope="col">End-to-end (95% CI)</th><th scope="col">If completed</th><th scope="col">Med ms</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="op">01</td><th scope="row"><code>gemma4-31b</code> (non-med, think ON)</th><td data-label="Completed"><code>200/200</code></td><td data-label="Strict"><code>200/200</code></td><td data-label="End-to-end"><strong>75.5%</strong> (69.1&ndash;80.9%)</td><td data-label="If completed"><code>75.5%</code></td><td data-label="Med ms">3,239.5</td></tr>
+          <tr><td class="op">02</td><th scope="row"><code>medgemma2-26b-nothink</code> (med, think OFF)</th><td data-label="Completed"><code>200/200</code></td><td data-label="Strict"><code>200/200</code></td><td data-label="End-to-end"><strong>72.0%</strong> (65.4&ndash;77.8%)</td><td data-label="If completed"><code>72.0%</code></td><td data-label="Med ms">649.5</td></tr>
+          <tr><td class="op">03</td><th scope="row"><code>medgemma2-26b</code> (med, think ON)</th><td data-label="Completed"><code>196/200</code></td><td data-label="Strict"><code>196/196</code></td><td data-label="End-to-end"><strong>69.5%</strong> (62.8&ndash;75.5%)</td><td data-label="If completed"><code>70.9%</code></td><td data-label="Med ms">2,606.5</td></tr>
+          <tr><td class="op">04</td><th scope="row"><code>gemma4-latest-nothink</code> (non-med E4B, think OFF)</th><td data-label="Completed"><code>200/200</code></td><td data-label="Strict"><code>200/200</code></td><td data-label="End-to-end"><strong>69.0%</strong> (62.3&ndash;75.0%)</td><td data-label="If completed"><code>69.0%</code></td><td data-label="Med ms">372.5</td></tr>
+          <tr><td class="op">05</td><th scope="row"><code>qwen3.8-27b</code> (non-med, default medium)</th><td data-label="Completed"><code>200/200</code></td><td data-label="Strict"><code>200/200</code></td><td data-label="End-to-end"><strong>69.0%</strong> (62.3&ndash;75.0%)</td><td data-label="If completed"><code>69.0%</code></td><td data-label="Med ms">2,555.0</td></tr>
+          <tr><td class="op">06</td><th scope="row"><code>medgemma2-e4b</code> (med, think ON)</th><td data-label="Completed"><code>196/200</code></td><td data-label="Strict"><code>196/196</code></td><td data-label="End-to-end"><strong>68.5%</strong> (61.8&ndash;74.5%)</td><td data-label="If completed"><code>69.9%</code></td><td data-label="Med ms">2,765.5</td></tr>
+          <tr><td class="op">07</td><th scope="row"><code>gemma4-26b</code> (non-med, think ON)</th><td data-label="Completed"><code>196/200</code></td><td data-label="Strict"><code>196/196</code></td><td data-label="End-to-end"><strong>68.0%</strong> (61.3&ndash;74.1%)</td><td data-label="If completed"><code>69.4%</code></td><td data-label="Med ms">2,123.5</td></tr>
+          <tr><td class="op">08</td><th scope="row"><code>medgemma2-e4b-nothink</code> (med, think OFF)</th><td data-label="Completed"><code>200/200</code></td><td data-label="Strict"><code>200/200</code></td><td data-label="End-to-end"><strong>68.0%</strong> (61.3&ndash;74.1%)</td><td data-label="If completed"><code>68.0%</code></td><td data-label="Med ms">547.5</td></tr>
+          <tr><td class="op">09</td><th scope="row"><code>gemma4-latest</code> (non-med E4B, think ON)</th><td data-label="Completed"><code>200/200</code></td><td data-label="Strict"><code>200/200</code></td><td data-label="End-to-end"><strong>67.0%</strong> (60.2&ndash;73.1%)</td><td data-label="If completed"><code>67.0%</code></td><td data-label="Med ms">2,202.5</td></tr>
+          <tr><td class="op">10</td><th scope="row"><code>gpt-oss-20b</code> (non-med, default medium)</th><td data-label="Completed"><code>200/200</code></td><td data-label="Strict"><code>200/200</code></td><td data-label="End-to-end"><strong>64.5%</strong> (57.6&ndash;70.8%)</td><td data-label="If completed"><code>64.5%</code></td><td data-label="Med ms">612.0</td></tr>
+          <tr><td class="op">11</td><th scope="row"><code>gemma4-26b-nothink</code> (non-med, think OFF)</th><td data-label="Completed"><code>200/200</code></td><td data-label="Strict"><code>200/200</code></td><td data-label="End-to-end"><strong>63.5%</strong> (56.6&ndash;69.9%)</td><td data-label="If completed"><code>63.5%</code></td><td data-label="Med ms">479.0</td></tr>
+          <tr><td class="op">12</td><th scope="row"><code>medgemma-27b</code> (med v1, non-thinking)</th><td data-label="Completed"><code>200/200</code></td><td data-label="Strict"><code>200/200</code></td><td data-label="End-to-end"><strong>63.0%</strong> (56.1&ndash;69.4%)</td><td data-label="If completed"><code>63.0%</code></td><td data-label="Med ms">1,618.0</td></tr>
+          <tr><td class="op">13</td><th scope="row"><code>medllama2</code> (med Llama 2 7B)</th><td data-label="Completed"><code>199/200</code></td><td data-label="Strict"><code>50/199</code></td><td data-label="End-to-end"><strong>45.5%</strong> (38.8&ndash;52.4%)</td><td data-label="If completed"><code>45.7%</code></td><td data-label="Med ms">401.0</td></tr>
+          <tr><td class="op">14</td><th scope="row"><code>meditron-7b</code> (med Llama 2 7B)</th><td data-label="Completed"><code>163/200</code></td><td data-label="Strict"><code>0/163</code></td><td data-label="End-to-end"><strong>0.0%</strong> (0.0&ndash;1.9%)</td><td data-label="If completed"><code>0.0%</code></td><td data-label="Med ms">1,642.0</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="part" id="ablation">
+      <header class="part-head">
+        <p class="part-no">Inspection 02</p>
+        <h2>What paired comparisons and ablations actually showed.</h2>
+        <p class="part-sub">Exact two-sided McNemar tests on identical items reveal where medical post-training helps, where thinking mode backfires under a fixed token cap, and why Clatterforge treats process completion separately from accuracy.</p>
+      </header>
+
+      <table class="routing" aria-label="Paired McNemar comparisons">
+        <thead>
+          <tr><th scope="col">Track</th><th scope="col">Arm A</th><th scope="col">Arm B</th><th scope="col">Delta (pp)</th><th scope="col">A-only / B-only</th><th scope="col">Exact p</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="op"><code>medqa</code></td><th scope="row"><code>medgemma2-26b</code> (88.5%)</th><td data-label="Arm B"><code>gemma4-26b</code> (81.0%)</td><td data-label="Delta"><code>+7.5</code></td><td data-label="Discordant"><code>17 / 2</code></td><td data-label="Exact p"><code>0.000729</code></td></tr>
+          <tr><td class="op"><code>medqa</code></td><th scope="row"><code>medgemma2-e4b</code> (65.0%)</th><td data-label="Arm B"><code>gemma4-latest</code> (77.5%)</td><td data-label="Delta"><code>-12.5</code></td><td data-label="Discordant"><code>12 / 37</code></td><td data-label="Exact p"><code>0.00047</code></td></tr>
+          <tr><td class="op"><code>medqa</code></td><th scope="row"><code>medgemma2-e4b</code> (65.0%)</th><td data-label="Arm B"><code>medgemma2-e4b-nothink</code> (79.5%)</td><td data-label="Delta"><code>-14.5</code></td><td data-label="Discordant"><code>7 / 36</code></td><td data-label="Exact p"><code>9e-06</code></td></tr>
+          <tr><td class="op"><code>medqa</code></td><th scope="row"><code>gemma4-26b</code> (81.0%)</th><td data-label="Arm B"><code>gemma4-26b-nothink</code> (91.0%)</td><td data-label="Delta"><code>-10.0</code></td><td data-label="Discordant"><code>3 / 23</code></td><td data-label="Exact p"><code>8.8e-05</code></td></tr>
+          <tr><td class="op"><code>medqa</code></td><th scope="row"><code>medgemma2-26b</code> (88.5%)</th><td data-label="Arm B"><code>qwen3.8-27b</code> (95.5%)</td><td data-label="Delta"><code>-7.0</code></td><td data-label="Discordant"><code>1 / 15</code></td><td data-label="Exact p"><code>0.000519</code></td></tr>
+          <tr><td class="op"><code>medcalc</code></td><th scope="row"><code>medgemma2-26b</code> (42.7%)</th><td data-label="Arm B"><code>gemma4-26b</code> (33.3%)</td><td data-label="Delta"><code>+9.3</code></td><td data-label="Discordant"><code>19 / 5</code></td><td data-label="Exact p"><code>0.006611</code></td></tr>
+          <tr><td class="op"><code>medcalc</code></td><th scope="row"><code>medgemma2-26b</code> (42.7%)</th><td data-label="Arm B"><code>medgemma2-26b-nothink</code> (60.0%)</td><td data-label="Delta"><code>-17.3</code></td><td data-label="Discordant"><code>5 / 31</code></td><td data-label="Exact p"><code>1.3e-05</code></td></tr>
+          <tr><td class="op"><code>medcalc</code></td><th scope="row"><code>medgemma2-26b</code> (42.7%)</th><td data-label="Arm B"><code>qwen3.8-27b</code> (70.7%)</td><td data-label="Delta"><code>-28.0</code></td><td data-label="Discordant"><code>8 / 50</code></td><td data-label="Exact p"><code>0</code></td></tr>
+          <tr><td class="op"><code>pubmedqa</code></td><th scope="row"><code>medgemma2-26b</code> (69.5%)</th><td data-label="Arm B"><code>medgemma-27b</code> (63.0%)</td><td data-label="Delta"><code>+6.5</code></td><td data-label="Discordant"><code>19 / 6</code></td><td data-label="Exact p"><code>0.01463</code></td></tr>
+        </tbody>
+      </table>
+
+      <div class="case-prose">
+        <h3>1. Pre-flight calibration caught a greedy-decoding loop in Gemma 4 / MedGemma 2</h3>
+        <p>In an initial 5-item/track calibration at <code>temperature: 0.0</code> with <code>reasoning: true</code>, <code>medgemma2:26b</code>, <code>medgemma2:e4b</code>, and <code>gemma4:26b</code> spun into self-verification loops inside thinking (<code>&ldquo;Let me re-calculate...&rdquo;</code>) and failed 40&ndash;80% of MedQA/MedCalc prompts at Clatterforge&rsquo;s 4,096-token cap (with 0 answer bytes emitted). Switching thinking-ON arms to Modelfile-default <code>temperature: 1.0</code> eliminated most MedQA and PubMedQA loops, while non-thinking arms ran cleanly at <code>temperature: 0.0</code>.</p>
+        <h3>2. Thinking ON vs. Thinking OFF flips rankings under a 4,096-token budget</h3>
+        <p>With thinking OFF (<code>reasoning: false</code>), <code>medgemma2-e4b-nothink</code> beat base <code>gemma4-latest-nothink</code> on MedQA by <strong>+7.0 pp</strong> (<code>79.5%</code> vs. <code>72.5%</code>), closely matching the directional domain lift Google reported for E4B. With thinking ON, however, <code>medgemma2-e4b</code> exhausted 4,096 tokens on <code>58/200</code> MedQA items and dropped to <code>65.0%</code> (<code>91.5%</code> conditional on completion). Similarly, <code>gemma4-26b</code> achieved <code>98.2%</code> on the <code>165/200</code> MedQA items it completed, yet lost to <code>medgemma2-26b</code> end-to-end (<code>81.0%</code> vs. <code>88.5%</code>) because MedGemma 2 stayed inside budget more often (<code>186/200</code> vs. <code>165/200</code>).</p>
+        <h3>3. Generalist Q4_K_M models remain formidable; legacy 7B medical models hit structural ceilings</h3>
+        <p>Non-medical <code>qwen3.8:27b</code> (using its native <code>medium</code> thinking default) finished <code>100%</code> of MedQA and PubMedQA and <code>148/150</code> of MedCalc-Bench, leading MedQA (<code>95.5%</code>) and tool-free MedCalc-Bench (<code>70.7%</code>). Dense <code>gemma4:31b</code> led PubMedQA (<code>75.5%</code>) and took second on MedQA (<code>93.0%</code>). Compared with MedGemma 1 (<code>medgemma:27b</code>), <code>medgemma2:26b</code> (thinking OFF) improved MedCalc-Bench from <code>42.7%</code> to <code>60.0%</code> and PubMedQA from <code>63.0%</code> to <code>72.0%</code> at <code>3.4&times;&ndash;3.9&times;</code> lower median latency. Meanwhile, legacy 7B Llama 2 baselines hit Clatterforge&rsquo;s <code>4,096</code> context limit on <code>96/150</code> MedCalc notes (<code>ContextOverflow</code>), and non-instruction-tuned <code>meditron:7b</code> echoed prompts without following zero-shot <code>FINAL_ANSWER:</code> formatting.</p>
+      </div>
+    </section>
+
+    <section class="part" id="provenance">
+      <header class="part-head">
+        <p class="part-no">Inspection 03</p>
+        <h2>Pinned Ollama artifacts &amp; re-run commands.</h2>
+        <p class="part-sub">Every inference passed Clatterforge&rsquo;s native Ollama verification with cloud-backed models rejected and exact SHA-256 weight digests pinned in configuration.</p>
+      </header>
+      <table class="routing" aria-label="Pinned local Ollama model provenance">
+        <thead>
+          <tr><th scope="col">Model tag</th><th scope="col">Class</th><th scope="col">Params / Quant</th><th scope="col">Ctx (nat / cfg)</th><th scope="col">Thinking</th><th scope="col">Pinned SHA-256 prefix</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row"><code>medgemma2:26b</code></th><td data-label="Class">Medical (HAI-DEF)</td><td data-label="Params">25.2B <code>Q4_K_M</code></td><td data-label="Ctx">262k / 16k</td><td data-label="Thinking"><code>true</code> &amp; <code>false</code></td><td data-label="SHA-256"><code class="case-hash">7c9577954411d13a</code></td></tr>
+          <tr><th scope="row"><code>medgemma2:e4b</code></th><td data-label="Class">Medical (HAI-DEF)</td><td data-label="Params">7.5B <code>Q4_K_M</code></td><td data-label="Ctx">131k / 16k</td><td data-label="Thinking"><code>true</code> &amp; <code>false</code></td><td data-label="SHA-256"><code class="case-hash">a08adf230cf205b6</code></td></tr>
+          <tr><th scope="row"><code>medgemma:27b</code></th><td data-label="Class">Medical v1 (HAI-DEF)</td><td data-label="Params">27.4B <code>Q4_K_M</code></td><td data-label="Ctx">131k / 16k</td><td data-label="Thinking">none</td><td data-label="SHA-256"><code class="case-hash">58238ae38f998274</code></td></tr>
+          <tr><th scope="row"><code>meditron:7b</code></th><td data-label="Class">Medical (Llama 2)</td><td data-label="Params">7B <code>Q4_0</code></td><td data-label="Ctx">2k / 4k</td><td data-label="Thinking">none</td><td data-label="SHA-256"><code class="case-hash">ad11a6250f543902</code></td></tr>
+          <tr><th scope="row"><code>medllama2:latest</code></th><td data-label="Class">Medical (Llama 2)</td><td data-label="Params">7B <code>Q4_0</code></td><td data-label="Ctx">4k / 4k</td><td data-label="Thinking">none</td><td data-label="SHA-256"><code class="case-hash">a53737ec0c72e31e</code></td></tr>
+          <tr><th scope="row"><code>gemma4:26b</code></th><td data-label="Class">General (Apache-2.0)</td><td data-label="Params">25.2B <code>Q4_K_M</code></td><td data-label="Ctx">262k / 16k</td><td data-label="Thinking"><code>true</code> &amp; <code>false</code></td><td data-label="SHA-256"><code class="case-hash">001e5dafc3c77684</code></td></tr>
+          <tr><th scope="row"><code>gemma4:latest</code></th><td data-label="Class">General E4B (Apache-2.0)</td><td data-label="Params">8.0B <code>Q4_K_M</code></td><td data-label="Ctx">131k / 16k</td><td data-label="Thinking"><code>true</code> &amp; <code>false</code></td><td data-label="SHA-256"><code class="case-hash">9ec987e7d0683d0f</code></td></tr>
+          <tr><th scope="row"><code>gemma4:31b</code></th><td data-label="Class">General (Apache-2.0)</td><td data-label="Params">30.7B <code>Q4_K_M</code></td><td data-label="Ctx">262k / 16k</td><td data-label="Thinking"><code>true</code></td><td data-label="SHA-256"><code class="case-hash">17ba34c06c801ba2</code></td></tr>
+          <tr><th scope="row"><code>qwen3.8:27b</code></th><td data-label="Class">General (Apache-2.0)</td><td data-label="Params">27.3B <code>Q4_K_M</code></td><td data-label="Ctx">262k / 16k</td><td data-label="Thinking">default <code>medium</code></td><td data-label="SHA-256"><code class="case-hash">aaee06c39dcf2437</code></td></tr>
+          <tr><th scope="row"><code>gpt-oss:20b</code></th><td data-label="Class">General (Apache-2.0)</td><td data-label="Params">20.9B <code>MXFP4</code></td><td data-label="Ctx">131k / 16k</td><td data-label="Thinking">default <code>medium</code></td><td data-label="SHA-256"><code class="case-hash">f38aa0c53da5f8c4</code></td></tr>
+        </tbody>
+      </table>
+
+      <div class="case-prose" id="rerun">
+        <h3>Re-run with Python 3.12 (stdlib only) + Rust 1.90.0</h3>
+        <pre class="case-log"><code>cargo +1.90.0 build --release --locked
+python examples/medgemma2-eval/prepare_datasets.py
+python examples/medgemma2-eval/run_eval.py --thinking-ablation --ablation-all-tracks
+python examples/medgemma2-eval/score_eval.py</code></pre>
+      </div>
+    </section>
+
+    <section class="part" id="downloads">
+      <header class="part-head">
+        <p class="part-no">Inspection 04</p>
+        <h2>Peer-review bundle &amp; all 7,700 receipts.</h2>
+        <p class="part-sub">Direct download. No account or email required. Host-specific paths are replaced with <code>&lt;checkout&gt;</code>, <code>&lt;state&gt;</code>, and <code>&lt;home&gt;</code>; raw third-party datasets are excluded and reproducible via <code>manifest.json</code>.</p>
+      </header>
+      <div class="case-downloads">
+        <article>
+          <h3>The sanitized evidence pack</h3>
+          <p>All stdlib evaluation scripts, frozen dataset manifest &amp; SHA-256s, pinned Ollama target configs, <code>summary.json</code>, <code>REPORT.md</code>, and compact JSONL receipts for all 7,700 runs.</p>
+          <a class="get" href="downloads/medgemma2-eval/evidence.zip" download>Download ZIP</a>
+        </article>
+        <article>
+          <h3>Browse in the repository</h3>
+          <p>Inspect the dataset freezer, runner, independent scorer, and bundle exporter directly under <code>examples/medgemma2-eval</code>.</p>
+          <a class="get" href="{{REPO}}/tree/main/examples/medgemma2-eval">Open source folder</a>
+        </article>
+      </div>
+      <p class="margin-note"><span>Verify</span> <a href="downloads/medgemma2-eval/SHA256SUMS.txt">download checksums</a> or <a href="downloads/medgemma2-eval/README.txt">read the evidence notes</a>.</p>
+      <p class="margin-note"><span>Earlier</span> Inspect <a href="examples.html">01 / protecting acceptance inputs</a> or <a href="adversarial-verifier.html">02 / independent adversarial verifier</a>.</p>
+    </section>
+  </main>
+  <footer class="foot"><p>Clatterforge is Apache-2.0. Model weights and coding CLIs are installed and licensed separately.</p><nav aria-label="Project"><a href="index.html">Overview</a><a href="examples.html">Example 01</a><a href="adversarial-verifier.html">Example 02</a><a href="{{REPO}}/issues">Issues</a></nav><p class="foot-mark">CF // SYSTEMS &middot; Control the chaos.</p></footer>
+</div>
+</body>
+</html>

@@ -39,6 +39,7 @@ MAINTAINED = [
     'site/index.html',
     'site/examples.html',
     'site/adversarial-verifier.html',
+    'site/medgemma2-eval.html',
 ]
 
 
