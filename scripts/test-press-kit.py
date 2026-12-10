@@ -373,6 +373,43 @@ class PressKitTests(unittest.TestCase):
             self.assertIn(cfg.spotlight_url, social[key])
             self.assertIn(cfg.release_url, social[key])
 
+    def test_overlong_urls_fail_closed_on_character_budget(self):
+        long_spot_180 = "https://example.github.io/" + ("a" * 150) + ".html"
+        cfg_180 = module.PressKitConfig(
+            version="0.2.1",
+            date="2026-12-10",
+            headline="Test",
+            summary="Test summary",
+            highlights=["One", "Two"],
+            repo_url="https://github.com/example/clatterforge",
+            site_url="https://example.github.io/clatterforge/",
+            release_url="https://github.com/example/clatterforge/releases/tag/v0.2.1",
+            spotlight_label="Demo",
+            spotlight_url=long_spot_180,
+            spotlight_summary="Short benchmark summary.",
+        )
+        with self.assertRaises(ValueError) as ctx1:
+            module.build_social_posts(cfg_180)
+        self.assertIn("budget", str(ctx1.exception).lower())
+
+        long_spot_250 = "https://example.invalid/" + ("b" * 221) + ".html"
+        cfg_250 = module.PressKitConfig(
+            version="0.2.1",
+            date="2026-12-10",
+            headline="Test",
+            summary="Test summary",
+            highlights=["One", "Two"],
+            repo_url="https://ex.co/r",
+            site_url="https://ex.co/s",
+            release_url="https://ex.co/rel",
+            spotlight_label="Demo",
+            spotlight_url=long_spot_250,
+            spotlight_summary="Thirty-four character summary text.",
+        )
+        with self.assertRaises(ValueError) as ctx2:
+            module.build_social_posts(cfg_250)
+        self.assertIn("budget", str(ctx2.exception).lower())
+
     def test_renders_social_cards_when_pillow_available(self):
         try:
             from PIL import Image
