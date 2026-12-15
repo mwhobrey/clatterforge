@@ -6,6 +6,10 @@ on:
     branches: [main]
     paths: ['site/**', '.github/workflows/pages.yml']
   # The download links name the latest published release, so republish when one is published.
+  # A Pages deployment made by a release event reuses the commit SHA of the push that
+  # built the release, and Pages can drop a same-SHA release deployment while reporting
+  # success (actions/deploy-pages#383). The release event therefore re-runs this workflow
+  # as workflow_dispatch, which deploys reliably.
   release:
     types: [published]
   workflow_dispatch:
@@ -18,7 +22,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  redispatch:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Re-run this workflow as workflow_dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH"
+
   build:
+    if: github.event_name != 'release'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
