@@ -1131,6 +1131,137 @@ impl LocalAgentPolicy {
 
 const LOCAL_CONTEXT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const LOCAL_CONTEXT_MANIFEST_MAX_BYTES: usize = 512 * 1024;
+const LOCAL_COUNCIL_PAYLOAD_MAX_BYTES: usize = 256 * 1024;
+
+#[derive(Deserialize)]
+struct LocalCouncilPayload {
+    system_prompt: String,
+    user_payload: serde_json::Value,
+}
+
+fn call_local_model_chat(
+    endpoint: &str,
+    model: &str,
+    expected_digest: Option<&str>,
+    system_prompt: &str,
+    user_content: &str,
+) -> Result<String> {
+    let base_endpoint = endpoint.trim_end_matches('/');
+    let tags_url = format!("{base_endpoint}/api/tags");
+    let chat_url = format!("{base_endpoint}/api/chat");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let body_text = rt.block_on(async {
+        let client = reqwest::Client::builder()
+            // The host's approved generation/idle limits are the real bound and kill this
+            // process when exceeded. This is only a backstop, set above the longest onboard
+            // profile (600 s low-spec) so it never undercuts an approved budget.
+            .timeout(std::time::Duration::from_secs(660))
+            .build()?;
+
+        // Enforce the pinned artifact digest (`O1`) before dispatching generation.
+        if let Some(expected) = expected_digest {
+            let normalize =
+                |d: &str| d.trim().strip_prefix("sha256:").unwrap_or(d.trim()).to_ascii_lowercase();
+            let expected_norm = normalize(expected);
+            let tags_resp = client
+                .get(&tags_url)
+                .send()
+                .await
+                .context("local model digest check (/api/tags) failed")?;
+            ensure!(
+                tags_resp.status().is_success(),
+                "local model /api/tags returned HTTP {}",
+                tags_resp.status()
+            );
+            let tags_json: serde_json::Value = tags_resp
+                .json()
+                .await
+                .context("invalid JSON from /api/tags during digest check")?;
+            let models = tags_json
+                .get("models")
+                .and_then(|v| v.as_array())
+                .context("missing 'models' array in /api/tags response")?;
+            let matched = models.iter().find(|item| {
+                item.get("name").and_then(|v| v.as_str()).is_some_and(|name| {
+                    name == model || (!model.contains(':') && name == format!("{model}:latest"))
+                })
+            });
+            let Some(item) = matched else {
+                anyhow::bail!(
+                    "local worker model '{}' not found in /api/tags during artifact digest verification",
+                    model
+                );
+            };
+            let actual_digest = item
+                .get("digest")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            ensure!(
+                normalize(actual_digest) == expected_norm,
+                "local worker model '{}' artifact digest mismatch: expected {}, got {}",
+                model,
+                expected,
+                actual_digest
+            );
+        }
+
+        let mut resp = client
+            .post(&chat_url)
+            .json(&serde_json::json!({
+                "model": model,
+                "stream": true,
+                "options": { "temperature": 0.0 },
+                "messages": [
+                    { "role": "system", "content": system_prompt },
+                    { "role": "user", "content": user_content }
+                ]
+            }))
+            .send()
+            .await
+            .context("local model HTTP request failed")?;
+        ensure!(
+            resp.status().is_success(),
+            "local model endpoint returned HTTP {}",
+            resp.status()
+        );
+        let mut raw_bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            ensure!(
+                raw_bytes.len() + chunk.len() <= 4 * 1024 * 1024,
+                "local model response exceeds 4 MiB"
+            );
+            raw_bytes.extend_from_slice(&chunk);
+            // Emit progress to stderr so the host inactivity monitor observes live token streaming (`O2`).
+            eprintln!("local-worker: streamed {} bytes", raw_bytes.len());
+        }
+        Ok::<String, anyhow::Error>(String::from_utf8(raw_bytes)?)
+    })?;
+    // Support both non-streaming JSON object and newline-delimited streaming chunks (as in mock Model server)
+    let mut content = String::new();
+    for line in body_text.lines().filter(|l| !l.trim().is_empty()) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line)
+            && let Some(piece) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str())
+        {
+            content.push_str(piece);
+        }
+    }
+    if content.is_empty()
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&body_text)
+        && let Some(piece) = val
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+    {
+        content.push_str(piece);
+    }
+    Ok(content)
+}
 
 /// `text` cut to at most `max` bytes at a character boundary.
 fn truncate_utf8(text: &str, max: usize) -> String {
@@ -1214,6 +1345,48 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
     let workspace = PathBuf::from(flag("--workspace").context("missing --workspace")?);
     let endpoint = flag("--endpoint").unwrap_or_else(|| "http://127.0.0.1:11434".into());
     let expected_digest = flag("--expected-digest").filter(|d| !d.trim().is_empty());
+
+    if let Some(payload_path) = flag("--council-payload") {
+        let mut raw = Vec::new();
+        {
+            use std::io::Read as _;
+            fs::File::open(&payload_path)
+                .with_context(|| format!("cannot read council payload {payload_path}"))?
+                .take(LOCAL_COUNCIL_PAYLOAD_MAX_BYTES as u64 + 1)
+                .read_to_end(&mut raw)
+                .with_context(|| format!("cannot read council payload {payload_path}"))?;
+        }
+        let _ = fs::remove_file(&payload_path);
+        ensure!(
+            raw.len() <= LOCAL_COUNCIL_PAYLOAD_MAX_BYTES,
+            "council payload exceeds {LOCAL_COUNCIL_PAYLOAD_MAX_BYTES} bytes"
+        );
+        let payload: LocalCouncilPayload =
+            serde_json::from_slice(&raw).context("invalid council payload JSON")?;
+        let user_content = match &payload.user_payload {
+            serde_json::Value::String(s) => s.clone(),
+            other => serde_json::to_string(other)?,
+        };
+        let content = call_local_model_chat(
+            &endpoint,
+            &model,
+            expected_digest.as_deref(),
+            &payload.system_prompt,
+            &user_content,
+        )?;
+        let extracted = crate::orchestration::extract_single_json_object(&content)
+            .context("local model did not return a single JSON object")?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "result": extracted
+            })
+        );
+        return Ok(0);
+    }
 
     // Collect explicitly passed `--allowed-file <path>` flags first (`O2`), falling back to
     // prompt extraction only when invoked manually without explicit flags.
@@ -1364,120 +1537,14 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
         "current_files": file_context,
         "read_only_context": read_only_context,
     });
-
-    let base_endpoint = endpoint.trim_end_matches('/');
-    let tags_url = format!("{base_endpoint}/api/tags");
-    let chat_url = format!("{base_endpoint}/api/chat");
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let body_text = rt.block_on(async {
-        let client = reqwest::Client::builder()
-            // The host's approved generation/idle limits are the real bound and kill this
-            // process when exceeded. This is only a backstop, set above the longest onboard
-            // profile (600 s low-spec) so it never undercuts an approved budget.
-            .timeout(std::time::Duration::from_secs(660))
-            .build()?;
-
-        // Enforce the pinned artifact digest (`O1`) before dispatching generation.
-        if let Some(expected) = &expected_digest {
-            let normalize = |d: &str| d.trim().strip_prefix("sha256:").unwrap_or(d.trim()).to_ascii_lowercase();
-            let expected_norm = normalize(expected);
-            let tags_resp = client
-                .get(&tags_url)
-                .send()
-                .await
-                .context("local model digest check (/api/tags) failed")?;
-            ensure!(
-                tags_resp.status().is_success(),
-                "local model /api/tags returned HTTP {}",
-                tags_resp.status()
-            );
-            let tags_json: serde_json::Value = tags_resp
-                .json()
-                .await
-                .context("invalid JSON from /api/tags during digest check")?;
-            let models = tags_json
-                .get("models")
-                .and_then(|v| v.as_array())
-                .context("missing 'models' array in /api/tags response")?;
-            let matched = models.iter().find(|item| {
-                item.get("name").and_then(|v| v.as_str()).is_some_and(|name| {
-                    name == model || (!model.contains(':') && name == format!("{model}:latest"))
-                })
-            });
-            let Some(item) = matched else {
-                anyhow::bail!(
-                    "local worker model '{}' not found in /api/tags during artifact digest verification",
-                    model
-                );
-            };
-            let actual_digest = item
-                .get("digest")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            ensure!(
-                normalize(actual_digest) == expected_norm,
-                "local worker model '{}' artifact digest mismatch: expected {}, got {}",
-                model,
-                expected,
-                actual_digest
-            );
-        }
-
-        let mut resp = client
-            .post(&chat_url)
-            .json(&serde_json::json!({
-                "model": model,
-                "stream": true,
-                "options": { "temperature": 0.0 },
-                "messages": [
-                    { "role": "system", "content": system_prompt },
-                    { "role": "user", "content": serde_json::to_string(&user_payload)? }
-                ]
-            }))
-            .send()
-            .await
-            .context("local model HTTP request failed")?;
-        ensure!(
-            resp.status().is_success(),
-            "local model endpoint returned HTTP {}",
-            resp.status()
-        );
-        let mut raw_bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            ensure!(
-                raw_bytes.len() + chunk.len() <= 4 * 1024 * 1024,
-                "local model response exceeds 4 MiB"
-            );
-            raw_bytes.extend_from_slice(&chunk);
-            // Emit progress to stderr so the host inactivity monitor observes live token streaming (`O2`).
-            eprintln!("local-worker: streamed {} bytes", raw_bytes.len());
-        }
-        Ok::<String, anyhow::Error>(String::from_utf8(raw_bytes)?)
-    })?;
-    // Support both non-streaming JSON object and newline-delimited streaming chunks (as in mock Model server)
-    let mut content = String::new();
-    for line in body_text.lines().filter(|l| !l.trim().is_empty()) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line)
-            && let Some(piece) = val
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_str())
-        {
-            content.push_str(piece);
-        }
-    }
-    if content.is_empty()
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&body_text)
-        && let Some(piece) = val
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_str())
-    {
-        content.push_str(piece);
-    }
+    let user_content = serde_json::to_string(&user_payload)?;
+    let content = call_local_model_chat(
+        &endpoint,
+        &model,
+        expected_digest.as_deref(),
+        system_prompt,
+        &user_content,
+    )?;
 
     let extracted = crate::orchestration::extract_single_json_object(&content)
         .context("local model did not return a single JSON object")?;
@@ -1733,7 +1800,7 @@ impl AgentBackend {
     /// Only `cursor-agent` needs its Windows hook-shell environment
     /// correction (M10.2's `cursor_process`); Codex, AGY, and Local spawn with the
     /// caller's ordinary environment unchanged.
-    fn process(&self, executable: &Path) -> Command {
+    pub(crate) fn process(&self, executable: &Path) -> Command {
         match self {
             Self::CursorAgent(_) => cursor_process(executable),
             Self::Codex(_) | Self::Agy(_) | Self::Grok(_) | Self::Local(_) => {
@@ -1741,6 +1808,51 @@ impl AgentBackend {
             }
         }
     }
+}
+
+/// Applies backend-native read-only flags for `Review` agentlets and `Council` seats.
+/// Callers still enforce zero-diff post-exit checks because not all backends support a read-only flag.
+pub(crate) fn apply_read_only_flags(
+    backend: &AgentBackend,
+    command: &mut PinnedCommand,
+) -> Result<()> {
+    match backend {
+        AgentBackend::Codex(_) => {
+            let flag = command
+                .args
+                .iter()
+                .position(|a| a == "--sandbox")
+                .context("missing Codex sandbox policy")?;
+            let value = command
+                .args
+                .get_mut(flag + 1)
+                .context("missing Codex sandbox policy")?;
+            *value = "read-only".into();
+        }
+        AgentBackend::Agy(_) => {
+            let flag = command
+                .args
+                .iter()
+                .position(|a| a == "--mode")
+                .context("missing AGY mode policy")?;
+            let value = command
+                .args
+                .get_mut(flag + 1)
+                .context("missing AGY mode policy")?;
+            *value = "plan".into();
+        }
+        AgentBackend::Grok(_) => {
+            // A review/council run is read-only: swap the edit allowance for an edit denial.
+            let flag = command
+                .args
+                .iter()
+                .position(|a| a == "--allow")
+                .context("missing Grok permission policy")?;
+            command.args[flag] = "--deny".into();
+        }
+        AgentBackend::CursorAgent(_) | AgentBackend::Local(_) => {}
+    }
+    Ok(())
 }
 
 fn probe(node: &Executable, index_js: &Path, args: &[&str]) -> Result<String> {
@@ -3467,51 +3579,14 @@ impl Agents {
                 command.args.push(manifest.to_string_lossy().into_owned());
             }
         }
-        if matches!(task.assignment.backend, AgentBackend::Codex(_))
-            && task
-                .assignment
-                .spec
-                .agentlet
-                .as_ref()
-                .is_some_and(|a| a.capability == crate::agentlet::Capability::Review)
+        if task
+            .assignment
+            .spec
+            .agentlet
+            .as_ref()
+            .is_some_and(|a| a.capability == crate::agentlet::Capability::Review)
         {
-            let flag = command
-                .args
-                .iter()
-                .position(|a| a == "--sandbox")
-                .context("missing Codex sandbox policy")?;
-            command.args[flag + 1] = "read-only".into();
-        }
-        if matches!(task.assignment.backend, AgentBackend::Agy(_))
-            && task
-                .assignment
-                .spec
-                .agentlet
-                .as_ref()
-                .is_some_and(|a| a.capability == crate::agentlet::Capability::Review)
-        {
-            let flag = command
-                .args
-                .iter()
-                .position(|a| a == "--mode")
-                .context("missing AGY mode policy")?;
-            command.args[flag + 1] = "plan".into();
-        }
-        if matches!(task.assignment.backend, AgentBackend::Grok(_))
-            && task
-                .assignment
-                .spec
-                .agentlet
-                .as_ref()
-                .is_some_and(|a| a.capability == crate::agentlet::Capability::Review)
-        {
-            // A review agentlet is read-only: swap the edit allowance for an edit denial.
-            let flag = command
-                .args
-                .iter()
-                .position(|a| a == "--allow")
-                .context("missing Grok permission policy")?;
-            command.args[flag] = "--deny".into();
+            apply_read_only_flags(&task.assignment.backend, &mut command)?;
         }
         let mut process = task.assignment.backend.process(&command.executable.path);
         // Agentlets always run on the allowlist; every preset assignment since #34 does too.

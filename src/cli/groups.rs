@@ -1,11 +1,11 @@
-//! Grouped management subcommands (`task`, `profile`, `preset`, `agentlet`, `race`, `lease`,
-//! `policy`, `grant`, `spark`, `session`, `inference`, `host`, and hidden `store`).
+//! Grouped management subcommands (`task`, `profile`, `preset`, `agentlet`, `race`, `council`,
+//! `lease`, `policy`, `grant`, `spark`, `session`, `inference`, `host`, and hidden `store`).
 
 use crate::cli::helpers::{self, CliContext, OrchestrateAction, StoreAction};
 use crate::service::ClearScope;
 use crate::store::FakeOutcome;
 use anyhow::Result;
-use clap::{Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
 use std::path::PathBuf;
 
 // --- task ---
@@ -485,6 +485,80 @@ pub fn handle_race(ctx: &CliContext, args: &RaceArgs) -> Result<()> {
         RaceCmd::Approve { race, digest } => helpers::run_race_approve(ctx, race, digest),
         RaceCmd::Run { race } => helpers::run_race_run(ctx, race),
         RaceCmd::Pick { race, task, digest } => helpers::run_race_pick(ctx, race, task, digest),
+    }
+}
+
+// --- council ---
+
+#[derive(Args, Debug)]
+pub struct CouncilArgs {
+    #[command(subcommand)]
+    pub command: CouncilCmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CouncilCmd {
+    /// Create a Mode A (planning) or Mode B (review) read-only adversarial council.
+    #[command(group = ArgGroup::new("target").required(true).args(["workflow", "task"]))]
+    Create {
+        #[arg(long)]
+        workflow: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long = "seat", required = true)]
+        seats: Vec<String>,
+        #[arg(long, default_value_t = 2)]
+        rounds: u8,
+    },
+    /// Show council state, metrics, and dossier preview.
+    Show { council: String },
+    /// Approve a council bound to its exact approval digest.
+    Approve {
+        council: String,
+        #[arg(long)]
+        digest: String,
+    },
+    /// Execute an approved council (Round 1 and optional Round 2).
+    Run { council: String },
+    /// Promote a completed Mode A planning council dossier into the workflow's operator_plan.
+    Promote { council: String },
+    /// Close a finished or abandoned council.
+    Close { council: String },
+    /// Explicitly retry a single failed seat in a partial round.
+    RetrySeat {
+        council: String,
+        #[arg(long)]
+        seat: String,
+    },
+    /// Explicitly continue a partial council with its reduced succeeded quorum.
+    Continue {
+        council: String,
+        #[arg(long, default_value_t = false)]
+        quorum: bool,
+    },
+}
+
+pub fn handle_council(ctx: &CliContext, args: &CouncilArgs) -> Result<()> {
+    match &args.command {
+        CouncilCmd::Create {
+            workflow,
+            task,
+            seats,
+            rounds,
+        } => helpers::run_council_create(ctx, workflow.as_deref(), task.as_deref(), seats, *rounds),
+        CouncilCmd::Show { council } => helpers::run_council_show(ctx, council),
+        CouncilCmd::Approve { council, digest } => {
+            helpers::run_council_approve(ctx, council, digest)
+        }
+        CouncilCmd::Run { council } => helpers::run_council_run(ctx, council),
+        CouncilCmd::Promote { council } => helpers::run_council_promote(ctx, council),
+        CouncilCmd::Close { council } => helpers::run_council_close(ctx, council),
+        CouncilCmd::RetrySeat { council, seat } => {
+            helpers::run_council_retry_seat(ctx, council, seat)
+        }
+        CouncilCmd::Continue { council, quorum } => {
+            helpers::run_council_continue(ctx, council, *quorum)
+        }
     }
 }
 

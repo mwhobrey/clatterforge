@@ -20,6 +20,7 @@ use crate::{
     cli_config::{self, CliConfig},
     codex::{CodexPolicy, Executable, PinnedCommand},
     context::prepare,
+    council::Councils,
     delivery::Deliveries,
     enrollment::{self, Enrollment, EnrollmentOperation, Enrollments},
     execution::{CodexEngine, ExecutionEngine},
@@ -1190,6 +1191,71 @@ pub fn run_race_show(ctx: &CliContext, race: &str) -> Result<()> {
 pub fn run_race_pick(ctx: &CliContext, race: &str, task: &str, digest: &str) -> Result<()> {
     let by = ctx.require_by()?;
     print_pretty_json(&Races::open(&ctx.state)?.pick(race, task, digest, by)?)
+}
+
+pub fn run_council_create(
+    ctx: &CliContext,
+    workflow: Option<&str>,
+    task: Option<&str>,
+    seats: &[String],
+    rounds: u8,
+) -> Result<()> {
+    let by = ctx.require_by()?;
+    let mut councils = Councils::open(&ctx.state)?;
+    let council = match (workflow, task) {
+        (Some(wf), None) => {
+            let id = TaskService::open(&ctx.state)
+                .and_then(|s| s.resolve(wf))
+                .unwrap_or_else(|_| wf.to_string());
+            councils.create_planning(&id, seats, rounds, by)?
+        }
+        (None, Some(t)) => {
+            let id = TaskService::open(&ctx.state)
+                .and_then(|s| s.resolve(t))
+                .unwrap_or_else(|_| t.to_string());
+            councils.create_review(&id, seats, rounds, by)?
+        }
+        _ => anyhow::bail!("specify exactly one of --workflow or --task"),
+    };
+    print_pretty_json(&council)
+}
+
+pub fn run_council_show(ctx: &CliContext, council: &str) -> Result<()> {
+    print_pretty_json(&Councils::open(&ctx.state)?.view(council)?)
+}
+
+pub fn run_council_approve(ctx: &CliContext, council: &str, digest: &str) -> Result<()> {
+    let by = ctx.require_by()?;
+    print_pretty_json(&Councils::open(&ctx.state)?.approve(council, digest, by)?)
+}
+
+pub fn run_council_run(ctx: &CliContext, council: &str) -> Result<()> {
+    let by = ctx.require_by()?;
+    print_pretty_json(&Councils::open(&ctx.state)?.run(council, by)?)
+}
+
+pub fn run_council_promote(ctx: &CliContext, council: &str) -> Result<()> {
+    let by = ctx.require_by()?;
+    print_pretty_json(&Councils::open(&ctx.state)?.promote(council, by)?)
+}
+
+pub fn run_council_close(ctx: &CliContext, council: &str) -> Result<()> {
+    let by = ctx.require_by()?;
+    print_pretty_json(&Councils::open(&ctx.state)?.close(council, by)?)
+}
+
+pub fn run_council_retry_seat(ctx: &CliContext, council: &str, seat: &str) -> Result<()> {
+    let by = ctx.require_by()?;
+    print_pretty_json(&Councils::open(&ctx.state)?.retry_seat(council, seat, by)?)
+}
+
+pub fn run_council_continue(ctx: &CliContext, council: &str, quorum: bool) -> Result<()> {
+    anyhow::ensure!(
+        quorum,
+        "pass --quorum to explicitly continue with a reduced quorum"
+    );
+    let by = ctx.require_by()?;
+    print_pretty_json(&Councils::open(&ctx.state)?.continue_with_quorum(council, by)?)
 }
 
 pub fn run_deliver_commit(

@@ -428,6 +428,22 @@ pub struct OperatorPlan {
     pub imported_at: u64,
     /// Where the operator says the plan came from, e.g. `desktop_chat`. Descriptive only.
     pub source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub falsification_cases: Vec<String>,
+}
+
+pub const MAX_FALSIFICATION_CASES: usize = 16;
+pub const MAX_FALSIFICATION_CASE_BYTES: usize = 512;
+
+pub fn validate_falsification_cases(cases: &[String]) -> Result<()> {
+    ensure!(
+        cases.len() <= MAX_FALSIFICATION_CASES
+            && cases.iter().all(|c| {
+                !c.trim().is_empty() && c.len() <= MAX_FALSIFICATION_CASE_BYTES && !c.contains('\0')
+            }),
+        "falsification_cases must contain at most {MAX_FALSIFICATION_CASES} non-empty entries up to {MAX_FALSIFICATION_CASE_BYTES} bytes each"
+    );
+    Ok(())
 }
 
 pub const MAX_OPERATOR_PLAN_BYTES: usize = 16 * 1024;
@@ -3649,6 +3665,20 @@ impl Workflows {
         by: &str,
         source: &str,
     ) -> Result<Workflow> {
+        self.import_plan_with_falsification(id, revision, text, Vec::new(), by, source)
+    }
+
+    /// Imports an operator-written plan along with bounded `falsification_cases` (for example
+    /// promoted from a Mode A Planning Council) into a workflow still awaiting approval.
+    pub fn import_plan_with_falsification(
+        &mut self,
+        id: &str,
+        revision: u64,
+        text: &str,
+        falsification_cases: Vec<String>,
+        by: &str,
+        source: &str,
+    ) -> Result<Workflow> {
         let text = text.trim();
         ensure!(!by.trim().is_empty(), "operator identifier required");
         ensure!(!text.is_empty(), "the plan is empty");
@@ -3657,6 +3687,11 @@ impl Workflows {
             "the plan is {} bytes; at most {MAX_OPERATOR_PLAN_BYTES}",
             text.len()
         );
+        let falsification_cases: Vec<String> = falsification_cases
+            .into_iter()
+            .map(|c| c.trim().to_string())
+            .collect();
+        validate_falsification_cases(&falsification_cases)?;
         let source = match source.trim() {
             "" => "desktop_chat",
             other => other,
@@ -3665,7 +3700,7 @@ impl Workflows {
             source.len() <= 64
                 && source
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b':'),
             "plan source must be a short label such as desktop_chat"
         );
         let plan = OperatorPlan {
@@ -3674,6 +3709,7 @@ impl Workflows {
             imported_by: by.trim().to_string(),
             imported_at: now(),
             source: source.to_string(),
+            falsification_cases,
         };
         self.change(id, revision, "workflow_plan_imported", |w| {
             ensure!(
@@ -4451,6 +4487,20 @@ impl Workflows {
                     let mut dispatch_objective = objective;
                     if let Some(brief) = operator_plan_brief(w.assignment.operator_plan.as_ref()) {
                         dispatch_objective.push_str(&brief);
+                    }
+                    if preset
+                        .agentlet
+                        .as_ref()
+                        .is_some_and(|a| a.capability == crate::agentlet::Capability::Testgen)
+                        && let Some(plan) = w.assignment.operator_plan.as_ref()
+                        && !plan.falsification_cases.is_empty()
+                    {
+                        dispatch_objective.push_str(
+                            "\n\nREQUIRED COUNCIL FALSIFICATION CASES (cover each failure class in your tests alongside error_grammars):",
+                        );
+                        for (idx, case) in plan.falsification_cases.iter().enumerate() {
+                            dispatch_objective.push_str(&format!("\n  {}. {}", idx + 1, case));
+                        }
                     }
                     if w.steps.len() == active_cursor {
                         if let Some(guidance) = w.resume_guidance.as_deref() {

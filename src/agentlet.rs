@@ -403,7 +403,7 @@ impl Report {
 /// `grok --output-format json` prints one pretty-printed document. A headless run that was
 /// refused a permission still exits 0 and says so only in `stopReason` ("cancelled"), so the
 /// stop reason is the success signal, never the exit code.
-fn grok_report(bytes: &[u8], stderr_path: &Path) -> Result<Report> {
+fn grok_report_payload(bytes: &[u8], stderr_path: &Path) -> Result<String> {
     let doc = grok_end_turn(bytes, stderr_path)?;
     let answer = doc["text"]
         .as_str()
@@ -417,7 +417,7 @@ fn grok_report(bytes: &[u8], stderr_path: &Path) -> Result<Report> {
         answer.trim_end().ends_with(value),
         "agentlet report is not the final CLI content"
     );
-    Report::parse(value)
+    Ok(value.to_string())
 }
 
 /// A Grok run is complete only when its one JSON document says `end_turn`; an exit code of 0
@@ -461,7 +461,10 @@ fn grok_end_turn(bytes: &[u8], stderr_path: &Path) -> Result<Value> {
     Ok(doc)
 }
 
-pub fn report_from_receipt(backend: &AgentBackend, receipt: &ProcessReceipt) -> Result<Report> {
+pub(crate) fn extract_json_payload_from_receipt(
+    backend: &AgentBackend,
+    receipt: &ProcessReceipt,
+) -> Result<String> {
     ensure!(
         receipt.outcome == "succeeded" && receipt.exit_code == Some(0) && receipt.tree_terminated,
         "agentlet process did not complete successfully"
@@ -488,7 +491,7 @@ pub fn report_from_receipt(backend: &AgentBackend, receipt: &ProcessReceipt) -> 
         );
     }
     if matches!(backend, AgentBackend::Grok(_)) {
-        return grok_report(&bytes, &receipt.stderr.artifact.path);
+        return grok_report_payload(&bytes, &receipt.stderr.artifact.path);
     }
     let mut answer = None;
     let mut terminal = false;
@@ -615,7 +618,12 @@ pub fn report_from_receipt(backend: &AgentBackend, receipt: &ProcessReceipt) -> 
     } else {
         answer
     };
-    Report::parse(report)
+    Ok(report.to_string())
+}
+
+pub fn report_from_receipt(backend: &AgentBackend, receipt: &ProcessReceipt) -> Result<Report> {
+    let payload = extract_json_payload_from_receipt(backend, receipt)?;
+    Report::parse(&payload)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
