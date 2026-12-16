@@ -133,6 +133,10 @@ pub struct AgentSpec {
     /// `npm ci` then `npm run build`. Part of the assignment, so approval covers them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_setup: Option<WorkspaceSetup>,
+    /// Workflow-promoted falsification cases forwarded to `Capability::Testgen` workers via
+    /// `agentlet::Input` (outside the 4 KiB `objective` bound).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub testgen_falsification_cases: Vec<String>,
 }
 
 /// Ordered commands that make a fresh worktree buildable: installed dependencies and
@@ -1239,27 +1243,47 @@ fn call_local_model_chat(
         }
         Ok::<String, anyhow::Error>(String::from_utf8(raw_bytes)?)
     })?;
-    // Support both non-streaming JSON object and newline-delimited streaming chunks (as in mock Model server)
-    let mut content = String::new();
-    for line in body_text.lines().filter(|l| !l.trim().is_empty()) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line)
-            && let Some(piece) = val
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_str())
-        {
-            content.push_str(piece);
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body_text) {
+        if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+            anyhow::bail!("local model error: {err}");
         }
-    }
-    if content.is_empty()
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&body_text)
-        && let Some(piece) = val
+        ensure!(
+            val.get("done").and_then(|d| d.as_bool()) == Some(true),
+            "local model response incomplete (missing done=true)"
+        );
+        let content = val
             .get("message")
             .and_then(|m| m.get("content"))
             .and_then(|c| c.as_str())
-    {
-        content.push_str(piece);
+            .unwrap_or_default()
+            .to_string();
+        return Ok(content);
     }
+
+    let mut content = String::new();
+    let mut saw_done = false;
+    for line in body_text.lines().filter(|l| !l.trim().is_empty()) {
+        let val: serde_json::Value =
+            serde_json::from_str(line).context("invalid JSON frame in local model stream")?;
+        if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+            anyhow::bail!("local model stream error: {err}");
+        }
+        ensure!(
+            !saw_done,
+            "local model stream emitted frame after done=true"
+        );
+        if let Some(piece) = val
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+        {
+            content.push_str(piece);
+        }
+        if val.get("done").and_then(|d| d.as_bool()) == Some(true) {
+            saw_done = true;
+        }
+    }
+    ensure!(saw_done, "local model stream ended without done=true");
     Ok(content)
 }
 
@@ -2282,6 +2306,15 @@ impl Agents {
         if let Some(agentlet) = &spec.agentlet {
             agentlet.validate_scope(&spec.allowed_files)?;
             backend.validate_agentlet()?;
+        }
+        if !spec.testgen_falsification_cases.is_empty() {
+            ensure!(
+                spec.agentlet
+                    .as_ref()
+                    .is_some_and(|a| a.capability == crate::agentlet::Capability::Testgen),
+                "testgen_falsification_cases requires a testgen agentlet"
+            );
+            crate::workflow::validate_falsification_cases(&spec.testgen_falsification_cases)?;
         }
         if let Some(sandbox) = &spec.sandbox {
             sandbox.validate()?;
@@ -3495,6 +3528,8 @@ impl Agents {
             prompt
         };
         let prompt = if let Some(agentlet) = &task.assignment.spec.agentlet {
+            let cases = (!task.assignment.spec.testgen_falsification_cases.is_empty())
+                .then_some(task.assignment.spec.testgen_falsification_cases.as_slice());
             let input = crate::agentlet::Input {
                 schema_version: 1,
                 objective: &task.assignment.spec.objective,
@@ -3504,6 +3539,7 @@ impl Agents {
                 allowed_files: &task.assignment.spec.allowed_files,
                 prior_context: task.assignment.handoff.as_ref().map(|h| h.context.as_str()),
                 review_context: task.review_context.as_ref(),
+                falsification_cases: cases,
             };
             agentlet.prompt(&input)?
         } else {
@@ -4320,6 +4356,7 @@ mod tests {
             sandbox: None,
             worker_env: None,
             workspace_setup: None,
+            testgen_falsification_cases: Vec::new(),
         };
         let text = serde_json::to_string(&spec).unwrap();
         let back: AgentSpec = serde_json::from_str(&text).unwrap();
@@ -4450,6 +4487,7 @@ gemini-4-argon-medium\tGemini 4 Argon (Medium)\n";
                     sandbox: None,
                     worker_env: None,
                     workspace_setup: None,
+                    testgen_falsification_cases: Vec::new(),
                 },
                 AgentBackend::Agy(AgyAgentPolicy {
                     executable: Executable::new(&exe).unwrap(),
@@ -4590,6 +4628,7 @@ gemini-4-argon-medium\tGemini 4 Argon (Medium)\n";
                         }],
                         timeout_ms: 30_000,
                     }),
+                    testgen_falsification_cases: Vec::new(),
                 },
                 AgentBackend::Agy(AgyAgentPolicy {
                     executable: Executable::new(&exe).unwrap(),

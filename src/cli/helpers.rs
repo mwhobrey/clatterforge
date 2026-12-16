@@ -1239,6 +1239,11 @@ pub fn run_council_promote(ctx: &CliContext, council: &str) -> Result<()> {
     print_pretty_json(&Councils::open(&ctx.state)?.promote(council, by)?)
 }
 
+pub fn run_council_reconcile(ctx: &CliContext, council: &str) -> Result<()> {
+    let by = ctx.require_by()?;
+    print_pretty_json(&Councils::open(&ctx.state)?.reconcile(council, by)?)
+}
+
 pub fn run_council_close(ctx: &CliContext, council: &str) -> Result<()> {
     let by = ctx.require_by()?;
     print_pretty_json(&Councils::open(&ctx.state)?.close(council, by)?)

@@ -22,9 +22,10 @@ use crate::{
     agent_preset::AgentPresets,
     agentlet::{configure_environment_with, extract_json_payload_from_receipt, validate_command},
     agents::{AgentBackend, AgentStatus, Agents, apply_read_only_flags},
+    coordination::Coordination,
     digest, ensure_table_schema, now, open_sqlite_with_retry,
     process::{OwnedProcess, ProcessControl},
-    repository::{Repository, canonical, git},
+    repository::{Repository, canonical, git, git_text},
     runner::{artifact, process_receipt, validate_artifact},
     service::{TaskService, with_repository_lease},
     stop::GlobalStop,
@@ -33,7 +34,7 @@ use crate::{
         MAX_FALSIFICATION_CASE_BYTES, MAX_FALSIFICATION_CASES, MAX_OPERATOR_PLAN_BYTES, Workflows,
         validate_falsification_cases,
     },
-    workflow_workspace::{Checkpoint, candidate_tree, stage_changes, validate_checkpoint},
+    workflow_workspace::{Checkpoint, candidate_tree, changed, stage_changes, validate_checkpoint},
 };
 
 pub const MIN_SEATS: usize = 2;
@@ -42,6 +43,7 @@ pub const MIN_ROUNDS: u8 = 1;
 pub const MAX_ROUNDS: u8 = 2;
 pub const MAX_SEAT_REPORT_BYTES: usize = 6 * 1024;
 pub const MAX_DOSSIER_BYTES: usize = MAX_OPERATOR_PLAN_BYTES;
+const MAX_LOCAL_REVIEW_DIFF_BYTES: usize = 128 * 1024;
 
 static WORKTREE_GIT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -124,6 +126,7 @@ pub enum CouncilStatus {
     Round2Complete,
     Round2Partial,
     Failed,
+    Unknown,
     Promoted,
     Closed,
 }
@@ -140,6 +143,7 @@ impl CouncilStatus {
             Self::Round2Complete => "round2_complete",
             Self::Round2Partial => "round2_partial",
             Self::Failed => "failed",
+            Self::Unknown => "unknown",
             Self::Promoted => "promoted",
             Self::Closed => "closed",
         }
@@ -274,9 +278,7 @@ impl CouncilRound2Report {
             validate_non_empty_bounded(&ch.claim, 512, "challenge.claim")?;
             validate_non_empty_bounded(&ch.critique, 768, "challenge.critique")?;
             validate_non_empty_bounded(&ch.evidence, 512, "challenge.evidence")?;
-            let matched = peer_seats
-                .iter()
-                .find(|p| p.seat_id == ch.target_seat || p.preset == ch.target_seat);
+            let matched = resolve_peer_seat(peer_seats, &ch.target_seat)?;
             let Some(peer) = matched else {
                 if ch.target_seat == self_seat.seat_id || ch.target_seat == self_seat.preset {
                     bail!(
@@ -355,6 +357,8 @@ pub struct CouncilInput {
     pub diff_artifact: Option<Artifact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_assignment_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,6 +395,8 @@ pub struct Council {
     pub round1_runs: Vec<SeatRunRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub round2_runs: Vec<SeatRunRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_attempts: Vec<SeatRunRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dossier: Option<CouncilDossier>,
     pub created_by: String,
@@ -410,16 +416,58 @@ pub struct Councils {
     root: PathBuf,
 }
 
-fn sanitize_seat_id(preset: &str, idx: usize) -> String {
+fn resolve_peer_seat<'a>(peer_seats: &[&'a SeatSpec], label: &str) -> Result<Option<&'a SeatSpec>> {
+    if let Some(exact) = peer_seats.iter().copied().find(|p| p.seat_id == label) {
+        return Ok(Some(exact));
+    }
+    let by_preset: Vec<&SeatSpec> = peer_seats
+        .iter()
+        .copied()
+        .filter(|p| p.preset == label)
+        .collect();
+    match by_preset.len() {
+        0 => Ok(None),
+        1 => Ok(Some(by_preset[0])),
+        _ => bail!("ambiguous seat label '{label}'; use exact seat_id"),
+    }
+}
+
+fn resolve_council_seat<'a>(seats: &'a [SeatSpec], label: &str) -> Result<&'a SeatSpec> {
+    if let Some(exact) = seats.iter().find(|s| s.seat_id == label) {
+        return Ok(exact);
+    }
+    let by_preset: Vec<&SeatSpec> = seats.iter().filter(|s| s.preset == label).collect();
+    match by_preset.len() {
+        0 => bail!("unknown seat '{label}'"),
+        1 => Ok(by_preset[0]),
+        _ => bail!("ambiguous seat label '{label}'; use exact seat_id"),
+    }
+}
+
+fn sanitize_seat_id(preset: &str) -> Option<String> {
     if !preset.is_empty()
         && preset.len() <= 48
         && preset
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        preset.to_string()
+        Some(preset.to_string())
     } else {
-        format!("seat-{}", idx + 1)
+        None
+    }
+}
+
+fn allocate_fallback_seat_id(
+    seen_seat_ids: &BTreeSet<String>,
+    reserved_names: &BTreeSet<String>,
+) -> String {
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("seat-{n}");
+        if !seen_seat_ids.contains(&candidate) && !reserved_names.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
     }
 }
 
@@ -441,8 +489,7 @@ fn parse_seat_specs(
     let catalog = AgentPresets::open(root)?;
     let expected_repo = canonical(expected_repo_checkout)?;
     let mut seen_presets = BTreeSet::new();
-    let mut seen_seat_ids = BTreeSet::new();
-    let mut seats = Vec::with_capacity(raw_specs.len());
+    let mut parsed_entries = Vec::with_capacity(raw_specs.len());
 
     for (idx, raw) in raw_specs.iter().enumerate() {
         let (preset_name, lens) = match raw.split_once('=') {
@@ -467,14 +514,25 @@ fn parse_seat_specs(
             .backend
             .validate()
             .with_context(|| format!("seat preset '{}' backend validation failed", preset.name))?;
-        let mut seat_id = sanitize_seat_id(&preset.name, idx);
-        if !seen_seat_ids.insert(seat_id.clone()) {
-            seat_id = format!("seat-{}", idx + 1);
-            ensure!(
-                seen_seat_ids.insert(seat_id.clone()),
-                "duplicate seat identifier {seat_id}"
-            );
-        }
+        parsed_entries.push((preset, lens));
+    }
+
+    let reserved_names: BTreeSet<String> = parsed_entries
+        .iter()
+        .map(|(preset, _)| preset.name.clone())
+        .collect();
+    let mut seen_seat_ids = BTreeSet::new();
+    let mut seats = Vec::with_capacity(parsed_entries.len());
+
+    for (preset, lens) in parsed_entries {
+        let seat_id = match sanitize_seat_id(&preset.name) {
+            Some(candidate) if seen_seat_ids.insert(candidate.clone()) => candidate,
+            _ => {
+                let fallback = allocate_fallback_seat_id(&seen_seat_ids, &reserved_names);
+                seen_seat_ids.insert(fallback.clone());
+                fallback
+            }
+        };
         seats.push(SeatSpec {
             seat_id,
             preset: preset.name,
@@ -570,12 +628,47 @@ impl Councils {
         Ok(out)
     }
 
-    fn save(&self, council: &Council) -> Result<()> {
+    fn insert_new(&self, council: &Council) -> Result<()> {
         self.connection.execute(
-            "INSERT OR REPLACE INTO agent_councils(id, record) VALUES (?1, ?2)",
+            "INSERT INTO agent_councils(id, record) VALUES (?1, ?2)",
             params![council.id, serde_json::to_string(council)?],
         )?;
         Ok(())
+    }
+
+    fn save_expected(&self, council: &Council, expected_revision: u64) -> Result<()> {
+        ensure!(
+            council.revision == expected_revision + 1,
+            "council revision conflict"
+        );
+        self.connection.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<()> {
+            let current_raw: Option<String> = self
+                .connection
+                .query_row(
+                    "SELECT record FROM agent_councils WHERE id=?1",
+                    [&council.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let current: Council = serde_json::from_str(&current_raw.context("unknown council")?)?;
+            ensure!(
+                current.revision == expected_revision,
+                "council revision conflict (expected {expected_revision}, actual {})",
+                current.revision
+            );
+            self.connection.execute(
+                "UPDATE agent_councils SET record=?2 WHERE id=?1",
+                params![council.id, serde_json::to_string(council)?],
+            )?;
+            Ok(())
+        })();
+        if res.is_ok() {
+            self.connection.execute_batch("COMMIT;")?;
+        } else {
+            let _ = self.connection.execute_batch("ROLLBACK;");
+        }
+        res
     }
 
     fn event(council: &mut Council, stage: &str, by: &str, note: Option<String>) {
@@ -601,6 +694,7 @@ impl Councils {
                 "candidate_tree": council.input.candidate_tree,
                 "diff_hash": council.input.diff_artifact.as_ref().map(|d| &d.hash),
                 "changed_files": council.input.changed_files,
+                "target_assignment_digest": council.input.target_assignment_digest,
             },
             "seats": council.seats.iter().map(|s| json!({
                 "seat_id": s.seat_id,
@@ -635,6 +729,7 @@ impl Councils {
             w.status
         );
         let repo = w.assignment.profile.repository.clone();
+        let target_assignment_digest = w.assignment.digest()?;
         let seats = parse_seat_specs(&self.root, &repo.checkout, seat_specs)?;
         let pack = workflows.context_pack(workflow_id)?;
 
@@ -660,9 +755,11 @@ impl Councils {
                 candidate_tree: None,
                 diff_artifact: None,
                 changed_files: Vec::new(),
+                target_assignment_digest: Some(target_assignment_digest),
             },
             round1_runs: Vec::new(),
             round2_runs: Vec::new(),
+            prior_attempts: Vec::new(),
             dossier: None,
             created_by: by.trim().to_string(),
             created_at: now(),
@@ -677,7 +774,7 @@ impl Councils {
             by,
             Some("mode=planning".into()),
         );
-        self.save(&council)?;
+        self.insert_new(&council)?;
         Ok(council)
     }
 
@@ -710,12 +807,31 @@ impl Councils {
                         .unwrap_or_else(|| task.assignment.spec.allowed_files.clone());
                     let tree =
                         candidate_tree(&self.root, &task.assignment.workspace, &repo.base, &scope)?;
+                    let extra_changes =
+                        changed(&self.root, &task.assignment.workspace, &tree, &scope)?;
+                    ensure!(
+                        extra_changes.is_empty(),
+                        "candidate workspace has changes outside approved scope: {}",
+                        extra_changes.join(", ")
+                    );
                     let checkpoint = Checkpoint {
                         tree: tree.clone(),
                         reference: String::new(),
                     };
                     let changed_files = stage_changes(&repo, &repo.base, &checkpoint)?;
-                    let diff = agents.patch(&task)?;
+                    let diff = git(
+                        &repo.checkout,
+                        &[
+                            "diff",
+                            "--binary",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            "--no-renames",
+                            &repo.base,
+                            &tree,
+                            "--",
+                        ],
+                    )?;
                     (tree, changed_files, diff)
                 } else if let (Some(rc), Some(patch_art)) = (&task.review_context, &task.patch) {
                     validate_artifact(patch_art)?;
@@ -842,9 +958,11 @@ impl Councils {
                 candidate_tree: Some(tree),
                 diff_artifact: Some(diff_artifact),
                 changed_files,
+                target_assignment_digest: None,
             },
             round1_runs: Vec::new(),
             round2_runs: Vec::new(),
+            prior_attempts: Vec::new(),
             dossier: None,
             created_by: by.trim().to_string(),
             created_at: now(),
@@ -859,7 +977,7 @@ impl Councils {
             by,
             Some("mode=review".into()),
         );
-        self.save(&council)?;
+        self.insert_new(&council)?;
         Ok(council)
     }
 
@@ -876,13 +994,14 @@ impl Councils {
             actual_digest == expected_digest.trim(),
             "current council approval digest required"
         );
+        let expected_rev = council.revision;
         council.status = CouncilStatus::Approved;
         council.revision += 1;
         council.approved_by = Some(by.trim().to_string());
         council.approved_at = Some(now());
         council.approval_digest = Some(actual_digest);
         Self::event(&mut council, "council_approved", by, None);
-        self.save(&council)?;
+        self.save_expected(&council, expected_rev)?;
         Ok(council)
     }
 
@@ -893,6 +1012,18 @@ impl Councils {
             .ensure_admission_allowed()?;
 
         let mut council = self.get(id)?;
+        let dossier_pending_only = council.dossier.is_none()
+            && ((council.rounds == 1 && council.status == CouncilStatus::Round1Complete)
+                || (council.rounds == 2 && council.status == CouncilStatus::Round2Complete));
+        if dossier_pending_only {
+            let expected_rev = council.revision;
+            council.dossier = Some(compile_dossier(&self.root, &council)?);
+            council.revision += 1;
+            Self::event(&mut council, "dossier_compiled", by, None);
+            self.save_expected(&council, expected_rev)?;
+            return Ok(council);
+        }
+
         let starting_from_round2 = council.status == CouncilStatus::Round1Complete
             && council.rounds == 2
             && council.round2_runs.is_empty();
@@ -902,10 +1033,14 @@ impl Councils {
             council.status.as_str()
         );
 
-        // Fail closed on tampered host inputs before mutating state into a running phase.
+        // Validate host inputs and prior-round artifacts before acquiring the repository lease or
+        // mutating council status.
         validate_artifact(&council.input.artifact)?;
         if let Some(diff) = &council.input.diff_artifact {
             validate_artifact(diff)?;
+        }
+        if starting_from_round2 {
+            let _ = validated_round1_artifacts(&council)?;
         }
 
         let root = self.root.clone();
@@ -913,57 +1048,72 @@ impl Councils {
         let council_id = council.id.clone();
 
         if !starting_from_round2 {
-            council.status = CouncilStatus::Round1Running;
-            council.revision += 1;
-            Self::event(&mut council, "round1_started", by, None);
-            self.save(&council)?;
-
-            let seats = council.seats.clone();
-            let runs =
+            let by_owned = by.to_string();
+            council =
                 with_repository_lease(&root, repo_identity.clone(), council_id.clone(), || {
-                    run_round_parallel(&root, &council, 1, &seats, &[])
+                    let store = Councils::open(&root)?;
+                    let mut current = store.get(&council_id)?;
+                    ensure!(
+                        current.status == CouncilStatus::Approved,
+                        "council is {}, not approved",
+                        current.status.as_str()
+                    );
+                    let expected_rev = current.revision;
+                    current.status = CouncilStatus::Round1Running;
+                    current.revision += 1;
+                    Self::event(&mut current, "round1_started", &by_owned, None);
+                    store.save_expected(&current, expected_rev)?;
+
+                    let seats = current.seats.clone();
+                    let runs = run_round_parallel(&root, &current, 1, &seats, &[])?;
+
+                    let mut after = store.get(&council_id)?;
+                    let after_rev = after.revision;
+                    after.round1_runs = runs;
+                    let succeeded = after
+                        .round1_runs
+                        .iter()
+                        .filter(|r| r.status == "succeeded")
+                        .count();
+                    if succeeded == 0 {
+                        after.status = CouncilStatus::Failed;
+                        after.revision += 1;
+                        Self::event(
+                            &mut after,
+                            "round1_failed",
+                            &by_owned,
+                            Some("0 seats succeeded".into()),
+                        );
+                    } else if succeeded < after.seats.len() {
+                        let total_seats = after.seats.len();
+                        after.status = CouncilStatus::Round1Partial;
+                        after.revision += 1;
+                        Self::event(
+                            &mut after,
+                            "round1_partial",
+                            &by_owned,
+                            Some(format!("{succeeded}/{total_seats} seats succeeded")),
+                        );
+                    } else {
+                        after.status = CouncilStatus::Round1Complete;
+                        after.revision += 1;
+                        Self::event(&mut after, "round1_completed", &by_owned, None);
+                    }
+                    store.save_expected(&after, after_rev)?;
+                    Ok(after)
                 })?;
-            council.round1_runs = runs;
-            let succeeded = council
-                .round1_runs
-                .iter()
-                .filter(|r| r.status == "succeeded")
-                .count();
-            if succeeded == 0 {
-                council.status = CouncilStatus::Failed;
-                council.revision += 1;
-                Self::event(
-                    &mut council,
-                    "round1_failed",
-                    by,
-                    Some("0 seats succeeded".into()),
-                );
-                self.save(&council)?;
+
+            if council.status != CouncilStatus::Round1Complete {
                 return Ok(council);
             }
-            if succeeded < council.seats.len() {
-                let total_seats = council.seats.len();
-                council.status = CouncilStatus::Round1Partial;
-                council.revision += 1;
-                Self::event(
-                    &mut council,
-                    "round1_partial",
-                    by,
-                    Some(format!("{succeeded}/{total_seats} seats succeeded")),
-                );
-                self.save(&council)?;
-                return Ok(council);
-            }
-            council.status = CouncilStatus::Round1Complete;
-            council.revision += 1;
-            Self::event(&mut council, "round1_completed", by, None);
             if council.rounds == 1 {
+                let expected_rev = council.revision;
                 council.dossier = Some(compile_dossier(&root, &council)?);
+                council.revision += 1;
                 Self::event(&mut council, "dossier_compiled", by, None);
-                self.save(&council)?;
+                self.save_expected(&council, expected_rev)?;
                 return Ok(council);
             }
-            self.save(&council)?;
         }
 
         // Round 2 across all Round 1 seats.
@@ -971,18 +1121,41 @@ impl Councils {
             .state()?
             .ensure_admission_allowed()?;
         let round1_artifacts = validated_round1_artifacts(&council)?;
-        council.status = CouncilStatus::Round2Running;
-        council.revision += 1;
-        Self::event(&mut council, "round2_started", by, None);
-        self.save(&council)?;
+        let by_owned = by.to_string();
+        council = with_repository_lease(&root, repo_identity, council_id.clone(), || {
+            let store = Councils::open(&root)?;
+            let mut current = store.get(&council_id)?;
+            ensure!(
+                current.status == CouncilStatus::Round1Complete
+                    && current.rounds == 2
+                    && current.round2_runs.is_empty(),
+                "council is {}, not ready for round 2",
+                current.status.as_str()
+            );
+            let expected_rev = current.revision;
+            current.status = CouncilStatus::Round2Running;
+            current.revision += 1;
+            Self::event(&mut current, "round2_started", &by_owned, None);
+            store.save_expected(&current, expected_rev)?;
 
-        let seats = council.seats.clone();
-        let runs = with_repository_lease(&root, repo_identity, council_id, || {
-            run_round_parallel(&root, &council, 2, &seats, &round1_artifacts)
+            let seats = current.seats.clone();
+            let runs = run_round_parallel(&root, &current, 2, &seats, &round1_artifacts)?;
+
+            let mut after = store.get(&council_id)?;
+            let after_rev = after.revision;
+            after.round2_runs = runs;
+            record_round2_outcome(&mut after, seats.len(), &by_owned);
+            store.save_expected(&after, after_rev)?;
+            Ok(after)
         })?;
-        council.round2_runs = runs;
-        finalize_round2(&self.root, &mut council, seats.len(), by)?;
-        self.save(&council)?;
+
+        if council.status == CouncilStatus::Round2Complete {
+            let expected_rev = council.revision;
+            council.dossier = Some(compile_dossier(&self.root, &council)?);
+            council.revision += 1;
+            Self::event(&mut council, "dossier_compiled", by, None);
+            self.save_expected(&council, expected_rev)?;
+        }
         Ok(council)
     }
 
@@ -992,7 +1165,7 @@ impl Councils {
             .state()?
             .ensure_admission_allowed()?;
 
-        let mut council = self.get(id)?;
+        let council = self.get(id)?;
         let round: u8 = match council.status {
             CouncilStatus::Round1Partial => 1,
             CouncilStatus::Round2Partial => 2,
@@ -1001,27 +1174,34 @@ impl Councils {
                 other.as_str()
             ),
         };
-        let target_seat = council
-            .seats
-            .iter()
-            .find(|s| s.seat_id == seat || s.preset == seat)
-            .cloned()
-            .with_context(|| format!("unknown seat '{seat}' in council {}", council.id))?;
+        let target_seat = resolve_council_seat(&council.seats, seat)?.clone();
 
-        let existing_failed = if round == 1 {
+        let prior_run = if round == 1 {
             council
                 .round1_runs
                 .iter()
-                .any(|r| r.seat_id == target_seat.seat_id && r.status == "failed")
+                .find(|r| r.seat_id == target_seat.seat_id)
         } else {
             council
                 .round2_runs
                 .iter()
-                .any(|r| r.seat_id == target_seat.seat_id && r.status == "failed")
-        };
+                .find(|r| r.seat_id == target_seat.seat_id)
+        }
+        .with_context(|| {
+            format!(
+                "missing round {round} record for seat '{}'",
+                target_seat.seat_id
+            )
+        })?;
         ensure!(
-            existing_failed,
-            "seat '{}' did not fail in round {round}; refusing replay",
+            prior_run.status == "failed",
+            "seat '{}' has status '{}' in round {round}; refusing replay",
+            target_seat.seat_id,
+            prior_run.status
+        );
+        ensure!(
+            prior_run.receipt.as_ref().is_none_or(|p| p.tree_terminated),
+            "seat '{}' process tree termination is unconfirmed; reconcile before retrying",
             target_seat.seat_id
         );
 
@@ -1030,78 +1210,151 @@ impl Councils {
         } else {
             Vec::new()
         };
-        // Fail closed on tampered host inputs before mutating state into a running phase.
         validate_artifact(&council.input.artifact)?;
         if let Some(diff) = &council.input.diff_artifact {
             validate_artifact(diff)?;
         }
 
         let root = self.root.clone();
-        let council_snapshot = council.clone();
-        let new_record = with_repository_lease(
+        let council_id = council.id.clone();
+        let by_owned = by.to_string();
+        let mut updated = with_repository_lease(
             &root,
             council.repository.identity.clone(),
-            council.id.clone(),
+            council_id.clone(),
             || {
-                execute_seat(
+                let store = Councils::open(&root)?;
+                let mut current = store.get(&council_id)?;
+                let expected_status = if round == 1 {
+                    CouncilStatus::Round1Partial
+                } else {
+                    CouncilStatus::Round2Partial
+                };
+                ensure!(
+                    current.status == expected_status,
+                    "council is {}, no longer in {}",
+                    current.status.as_str(),
+                    expected_status.as_str()
+                );
+                let attempt = current
+                    .prior_attempts
+                    .iter()
+                    .filter(|r| r.round == round && r.seat_id == target_seat.seat_id)
+                    .count()
+                    + 2;
+
+                let claim_rev = current.revision;
+                current.status = if round == 1 {
+                    CouncilStatus::Round1Running
+                } else {
+                    CouncilStatus::Round2Running
+                };
+                current.revision += 1;
+                Self::event(
+                    &mut current,
+                    "seat_retry_started",
+                    &by_owned,
+                    Some(format!(
+                        "round={round} seat={} attempt={attempt}",
+                        target_seat.seat_id
+                    )),
+                );
+                store.save_expected(&current, claim_rev)?;
+
+                let new_record = match execute_seat(
                     &root,
-                    &council_snapshot,
+                    &current,
                     round,
                     &target_seat,
                     &round1_artifacts,
-                )
+                    attempt,
+                ) {
+                    Ok(rec) => rec,
+                    Err(error) => {
+                        let status = if is_uncertain_process_error(&error) {
+                            "unknown"
+                        } else {
+                            "failed"
+                        };
+                        SeatRunRecord {
+                            seat_id: target_seat.seat_id.clone(),
+                            round,
+                            status: status.into(),
+                            zero_diff_passed: false,
+                            contract_valid: false,
+                            artifact: None,
+                            receipt: None,
+                            error: Some(format!("{error:#}")),
+                            completed_at: now(),
+                        }
+                    }
+                };
+
+                let mut after = store.get(&council_id)?;
+                let after_rev = after.revision;
+                if round == 1 {
+                    if let Some(slot) = after
+                        .round1_runs
+                        .iter_mut()
+                        .find(|r| r.seat_id == target_seat.seat_id)
+                    {
+                        after.prior_attempts.push(slot.clone());
+                        *slot = new_record;
+                    }
+                    let succeeded = after
+                        .round1_runs
+                        .iter()
+                        .filter(|r| r.status == "succeeded")
+                        .count();
+                    after.status = if succeeded == after.seats.len() {
+                        CouncilStatus::Round1Complete
+                    } else {
+                        CouncilStatus::Round1Partial
+                    };
+                } else {
+                    if let Some(slot) = after
+                        .round2_runs
+                        .iter_mut()
+                        .find(|r| r.seat_id == target_seat.seat_id)
+                    {
+                        after.prior_attempts.push(slot.clone());
+                        *slot = new_record;
+                    }
+                    let expected = after.round2_runs.len().max(1);
+                    let succeeded = after
+                        .round2_runs
+                        .iter()
+                        .filter(|r| r.status == "succeeded")
+                        .count();
+                    after.status = if succeeded == expected {
+                        CouncilStatus::Round2Complete
+                    } else {
+                        CouncilStatus::Round2Partial
+                    };
+                }
+                after.revision += 1;
+                Self::event(
+                    &mut after,
+                    "seat_retried",
+                    &by_owned,
+                    Some(format!("round={round} seat={}", target_seat.seat_id)),
+                );
+                store.save_expected(&after, after_rev)?;
+                Ok(after)
             },
         )?;
 
-        if round == 1 {
-            if let Some(slot) = council
-                .round1_runs
-                .iter_mut()
-                .find(|r| r.seat_id == target_seat.seat_id)
-            {
-                *slot = new_record;
-            }
-            let succeeded = council
-                .round1_runs
-                .iter()
-                .filter(|r| r.status == "succeeded")
-                .count();
-            if succeeded == council.seats.len() {
-                council.status = CouncilStatus::Round1Complete;
-                if council.rounds == 1 {
-                    council.dossier = Some(compile_dossier(&self.root, &council)?);
-                    Self::event(&mut council, "dossier_compiled", by, None);
-                }
-            }
-        } else {
-            if let Some(slot) = council
-                .round2_runs
-                .iter_mut()
-                .find(|r| r.seat_id == target_seat.seat_id)
-            {
-                *slot = new_record;
-            }
-            let expected = council.round2_runs.len().max(1);
-            let succeeded = council
-                .round2_runs
-                .iter()
-                .filter(|r| r.status == "succeeded")
-                .count();
-            if succeeded == expected {
-                council.status = CouncilStatus::Round2Complete;
-                council.dossier = Some(compile_dossier(&self.root, &council)?);
-                Self::event(&mut council, "dossier_compiled", by, None);
-            }
+        let ready_for_dossier =
+            (round == 1 && updated.rounds == 1 && updated.status == CouncilStatus::Round1Complete)
+                || (round == 2 && updated.status == CouncilStatus::Round2Complete);
+        if ready_for_dossier {
+            let expected_rev = updated.revision;
+            updated.dossier = Some(compile_dossier(&self.root, &updated)?);
+            updated.revision += 1;
+            Self::event(&mut updated, "dossier_compiled", by, None);
+            self.save_expected(&updated, expected_rev)?;
         }
-        council.revision += 1;
-        Self::event(
-            &mut council,
-            "seat_retried",
-            by,
-            Some(format!("round={round} seat={}", target_seat.seat_id)),
-        );
-        self.save(&council)?;
-        Ok(council)
+        Ok(updated)
     }
 
     pub fn continue_with_quorum(&mut self, id: &str, by: &str) -> Result<Council> {
@@ -1111,6 +1364,11 @@ impl Councils {
             .ensure_admission_allowed()?;
 
         let mut council = self.get(id)?;
+        validate_artifact(&council.input.artifact)?;
+        if let Some(diff) = &council.input.diff_artifact {
+            validate_artifact(diff)?;
+        }
+
         match council.status {
             CouncilStatus::Round1Partial => {
                 let succeeded_ids: BTreeSet<String> = council
@@ -1124,8 +1382,8 @@ impl Councils {
                         !succeeded_ids.is_empty(),
                         "at least 1 succeeded seat required to compile round 1 quorum dossier"
                     );
+                    let expected_rev = council.revision;
                     council.status = CouncilStatus::Round1Complete;
-                    council.dossier = Some(compile_dossier(&self.root, &council)?);
                     council.revision += 1;
                     Self::event(
                         &mut council,
@@ -1133,7 +1391,13 @@ impl Councils {
                         by,
                         Some(format!("round=1 quorum={}", succeeded_ids.len())),
                     );
-                    self.save(&council)?;
+                    self.save_expected(&council, expected_rev)?;
+
+                    let dossier_rev = council.revision;
+                    council.dossier = Some(compile_dossier(&self.root, &council)?);
+                    council.revision += 1;
+                    Self::event(&mut council, "dossier_compiled", by, None);
+                    self.save_expected(&council, dossier_rev)?;
                     return Ok(council);
                 }
                 ensure!(
@@ -1148,33 +1412,57 @@ impl Councils {
                     .filter(|s| succeeded_ids.contains(&s.seat_id))
                     .cloned()
                     .collect();
-                council.status = CouncilStatus::Round2Running;
-                council.revision += 1;
-                Self::event(
-                    &mut council,
-                    "quorum_round2_started",
-                    by,
-                    Some(format!("quorum={}", quorum_seats.len())),
-                );
-                self.save(&council)?;
-
-                // Fail closed on tampered host inputs before mutating state into a running phase.
-                validate_artifact(&council.input.artifact)?;
-                if let Some(diff) = &council.input.diff_artifact {
-                    validate_artifact(diff)?;
-                }
 
                 let root = self.root.clone();
-                let runs = with_repository_lease(
+                let council_id = council.id.clone();
+                let by_owned = by.to_string();
+                let mut updated = with_repository_lease(
                     &root,
                     council.repository.identity.clone(),
-                    council.id.clone(),
-                    || run_round_parallel(&root, &council, 2, &quorum_seats, &round1_artifacts),
+                    council_id.clone(),
+                    || {
+                        let store = Councils::open(&root)?;
+                        let mut current = store.get(&council_id)?;
+                        ensure!(
+                            current.status == CouncilStatus::Round1Partial,
+                            "council is {}, no longer round1_partial",
+                            current.status.as_str()
+                        );
+                        let claim_rev = current.revision;
+                        current.status = CouncilStatus::Round2Running;
+                        current.revision += 1;
+                        Self::event(
+                            &mut current,
+                            "quorum_round2_started",
+                            &by_owned,
+                            Some(format!("quorum={}", quorum_seats.len())),
+                        );
+                        store.save_expected(&current, claim_rev)?;
+
+                        let runs = run_round_parallel(
+                            &root,
+                            &current,
+                            2,
+                            &quorum_seats,
+                            &round1_artifacts,
+                        )?;
+
+                        let mut after = store.get(&council_id)?;
+                        let after_rev = after.revision;
+                        after.round2_runs = runs;
+                        record_round2_outcome(&mut after, quorum_seats.len(), &by_owned);
+                        store.save_expected(&after, after_rev)?;
+                        Ok(after)
+                    },
                 )?;
-                council.round2_runs = runs;
-                finalize_round2(&self.root, &mut council, quorum_seats.len(), by)?;
-                self.save(&council)?;
-                Ok(council)
+                if updated.status == CouncilStatus::Round2Complete {
+                    let dossier_rev = updated.revision;
+                    updated.dossier = Some(compile_dossier(&self.root, &updated)?);
+                    updated.revision += 1;
+                    Self::event(&mut updated, "dossier_compiled", by, None);
+                    self.save_expected(&updated, dossier_rev)?;
+                }
+                Ok(updated)
             }
             CouncilStatus::Round2Partial => {
                 let succeeded = council
@@ -1186,8 +1474,8 @@ impl Councils {
                     succeeded >= 1,
                     "at least 1 succeeded round 2 seat required to finalize quorum dossier"
                 );
+                let expected_rev = council.revision;
                 council.status = CouncilStatus::Round2Complete;
-                council.dossier = Some(compile_dossier(&self.root, &council)?);
                 council.revision += 1;
                 Self::event(
                     &mut council,
@@ -1195,7 +1483,13 @@ impl Councils {
                     by,
                     Some(format!("round=2 quorum={succeeded}")),
                 );
-                self.save(&council)?;
+                self.save_expected(&council, expected_rev)?;
+
+                let dossier_rev = council.revision;
+                council.dossier = Some(compile_dossier(&self.root, &council)?);
+                council.revision += 1;
+                Self::event(&mut council, "dossier_compiled", by, None);
+                self.save_expected(&council, dossier_rev)?;
                 Ok(council)
             }
             other => bail!(
@@ -1244,6 +1538,12 @@ impl Councils {
             w.assignment.profile.repository.base == council.repository.base,
             "target workflow base commit changed since council creation"
         );
+        if let Some(expected_assignment) = &council.input.target_assignment_digest {
+            ensure!(
+                w.assignment.digest()? == *expected_assignment,
+                "target workflow assignment changed since council creation"
+            );
+        }
         workflows.import_plan_with_falsification(
             &workflow_id,
             w.revision,
@@ -1253,6 +1553,7 @@ impl Councils {
             &format!("council:{}", council.id),
         )?;
 
+        let expected_rev = council.revision;
         council.status = CouncilStatus::Promoted;
         council.revision += 1;
         Self::event(
@@ -1261,7 +1562,36 @@ impl Councils {
             by,
             Some(format!("workflow={workflow_id}")),
         );
-        self.save(&council)?;
+        self.save_expected(&council, expected_rev)?;
+        Ok(council)
+    }
+
+    pub fn reconcile(&mut self, id: &str, by: &str) -> Result<Council> {
+        ensure!(!by.trim().is_empty(), "operator label required");
+        let mut council = self.get(id)?;
+        ensure!(
+            matches!(
+                council.status,
+                CouncilStatus::Round1Running | CouncilStatus::Round2Running
+            ),
+            "council is {}, not running; reconcile only applies to interrupted running councils",
+            council.status.as_str()
+        );
+        if let Some(holder) =
+            Coordination::open(&self.root)?.holder(&council.repository.identity)?
+            && holder == council.id
+        {
+            bail!(
+                "council {} still holds the repository lease for {}; confirm the process is dead and clear the lease before reconciling",
+                council.id,
+                council.repository.identity
+            );
+        }
+        let expected_rev = council.revision;
+        council.status = CouncilStatus::Unknown;
+        council.revision += 1;
+        Self::event(&mut council, "council_reconciled", by, None);
+        self.save_expected(&council, expected_rev)?;
         Ok(council)
     }
 
@@ -1278,14 +1608,16 @@ impl Councils {
                     | CouncilStatus::Round2Complete
                     | CouncilStatus::Round2Partial
                     | CouncilStatus::Failed
+                    | CouncilStatus::Unknown
             ),
             "council is {}, cannot close",
             council.status.as_str()
         );
+        let expected_rev = council.revision;
         council.status = CouncilStatus::Closed;
         council.revision += 1;
         Self::event(&mut council, "council_closed", by, None);
-        self.save(&council)?;
+        self.save_expected(&council, expected_rev)?;
         Ok(council)
     }
 
@@ -1339,12 +1671,7 @@ impl Councils {
     }
 }
 
-fn finalize_round2(
-    root: &Path,
-    council: &mut Council,
-    expected_seats: usize,
-    by: &str,
-) -> Result<()> {
+fn record_round2_outcome(council: &mut Council, expected_seats: usize, by: &str) {
     let succeeded = council
         .round2_runs
         .iter()
@@ -1370,12 +1697,16 @@ fn finalize_round2(
         );
     } else {
         council.status = CouncilStatus::Round2Complete;
-        council.dossier = Some(compile_dossier(root, council)?);
         council.revision += 1;
         Councils::event(council, "round2_completed", by, None);
-        Councils::event(council, "dossier_compiled", by, None);
     }
-    Ok(())
+}
+
+fn is_uncertain_process_error(error: &anyhow::Error) -> bool {
+    let msg = format!("{error:#}").to_ascii_lowercase();
+    msg.contains("tree termination")
+        || msg.contains("process observation")
+        || msg.contains("still running")
 }
 
 fn validated_round1_artifacts(council: &Council) -> Result<Vec<(SeatSpec, Artifact)>> {
@@ -1416,19 +1747,26 @@ fn run_round_parallel(
             let round1_artifacts = round1_artifacts.to_vec();
             std::thread::spawn(move || -> SeatRunRecord {
                 let seat_id = seat.seat_id.clone();
-                match execute_seat(&root, &council, round, &seat, &round1_artifacts) {
+                match execute_seat(&root, &council, round, &seat, &round1_artifacts, 1) {
                     Ok(record) => record,
-                    Err(error) => SeatRunRecord {
-                        seat_id,
-                        round,
-                        status: "failed".into(),
-                        zero_diff_passed: false,
-                        contract_valid: false,
-                        artifact: None,
-                        receipt: None,
-                        error: Some(format!("{error:#}")),
-                        completed_at: now(),
-                    },
+                    Err(error) => {
+                        let status = if is_uncertain_process_error(&error) {
+                            "unknown"
+                        } else {
+                            "failed"
+                        };
+                        SeatRunRecord {
+                            seat_id,
+                            round,
+                            status: status.into(),
+                            zero_diff_passed: false,
+                            contract_valid: false,
+                            artifact: None,
+                            receipt: None,
+                            error: Some(format!("{error:#}")),
+                            completed_at: now(),
+                        }
+                    }
                 }
             })
         })
@@ -1538,6 +1876,7 @@ fn execute_seat(
     round: u8,
     seat: &SeatSpec,
     round1_artifacts: &[(SeatSpec, Artifact)],
+    attempt: usize,
 ) -> Result<SeatRunRecord> {
     seat.backend.validate()?;
     validate_artifact(&council.input.artifact)?;
@@ -1626,6 +1965,33 @@ fn execute_seat(
         } else {
             "Return ONLY one JSON object matching: {\"schema_version\":1,\"summary\":\"...\",\"agreements\":[],\"challenges\":[{\"target_seat\":\"...\",\"claim\":\"...\",\"critique\":\"...\",\"evidence\":\"...\"}],\"unresolved_disputes\":[{\"topic\":\"...\",\"positions\":[\"...\",\"...\"],\"why_unresolved\":\"...\"}],\"falsification_cases\":[]}"
         };
+        let mut user_payload = json!({
+            "round": round,
+            "council_id": council.id,
+            "objective": council.objective,
+            "acceptance": council.acceptance,
+            "input_brief": input_text,
+            "peer_round1_reports": peer_json,
+        });
+        if let Some(diff) = &council.input.diff_artifact {
+            let diff_bytes = fs::read(&diff.path)?;
+            let diff_text = std::str::from_utf8(&diff_bytes).map_err(|_| {
+                anyhow::anyhow!("local council seat cannot review candidate diff: non-UTF-8 diff")
+            })?;
+            if diff_bytes.len() > 8192 {
+                ensure!(
+                    diff_bytes.len() <= MAX_LOCAL_REVIEW_DIFF_BYTES,
+                    "local council seat cannot review candidate diff: exceeds {MAX_LOCAL_REVIEW_DIFF_BYTES}-byte local payload bound"
+                );
+                user_payload
+                    .as_object_mut()
+                    .expect("user_payload is object")
+                    .insert(
+                        "candidate_diff".into(),
+                        Value::String(diff_text.to_string()),
+                    );
+            }
+        }
         let local_payload = json!({
             "system_prompt": format!(
                 "You are a read-only Clatterforge Council seat (`{}`, lens `{}`). {}\n{}",
@@ -1634,14 +2000,7 @@ fn execute_seat(
                 seat.lens.directive(),
                 schema_hint
             ),
-            "user_payload": {
-                "round": round,
-                "council_id": council.id,
-                "objective": council.objective,
-                "acceptance": council.acceptance,
-                "input_brief": input_text,
-                "peer_round1_reports": peer_json,
-            }
+            "user_payload": user_payload,
         });
         fs::write(&payload_path, serde_json::to_vec(&local_payload)?)?;
         command.args.push("--council-payload".into());
@@ -1654,6 +2013,13 @@ fn execute_seat(
     };
 
     apply_read_only_flags(&seat.backend, &mut command)?;
+    if matches!(seat.backend, AgentBackend::Agy(_)) {
+        // Council seats must not auto-approve permission prompts on AGY (`--mode plan` alone
+        // would be overridden by `--dangerously-skip-permissions`).
+        command
+            .args
+            .retain(|arg| arg != "--dangerously-skip-permissions");
+    }
     validate_command(&command)?;
 
     let mut process = seat.backend.process(&command.executable.path);
@@ -1662,12 +2028,14 @@ fn execute_seat(
 
     let receipt_dir = cdir
         .join("receipts")
-        .join(format!("{}_r{round}", seat.seat_id));
+        .join(format!("{}_r{round}_a{attempt}", seat.seat_id));
     fs::create_dir_all(&receipt_dir)?;
     let capture_cap = match seat.backend {
         AgentBackend::Agy(_) | AgentBackend::Codex(_) | AgentBackend::Grok(_) => 4 * 1024 * 1024,
         _ => 65_536,
     };
+    let stop = GlobalStop::open(root)?;
+    stop.state()?.ensure_admission_allowed()?;
     let handle = OwnedProcess::spawn(
         &mut process,
         capture_cap,
@@ -1676,7 +2044,6 @@ fn execute_seat(
             &receipt_dir.join("seat.stderr.part"),
         )),
     )?;
-    let stop = GlobalStop::open(root)?;
     let result = handle.wait_observed_optional(Some(seat.generation_timeout_ms), |_| {
         if stop.state()?.stopped {
             return Ok(ProcessControl::Cancel);
@@ -1685,10 +2052,35 @@ fn execute_seat(
     })?;
     let receipt = process_receipt(result, command.argv(), &workspace, &receipt_dir, "seat")?;
 
-    // Post-exit zero-diff check: any modified or untracked file fails the seat immediately.
+    // Post-exit read-only guardrails:
+    // 1. HEAD must still match the pinned base commit (blocks commits/checkouts in the worktree).
+    // 2. Working tree must be completely clean including untracked and `.gitignore`-matched files.
+    let head = git_text(&workspace, &["rev-parse", "HEAD"])?;
+    if head != council.repository.base {
+        return Ok(SeatRunRecord {
+            seat_id: seat.seat_id.clone(),
+            round,
+            status: "failed".into(),
+            zero_diff_passed: false,
+            contract_valid: false,
+            artifact: None,
+            receipt: Some(receipt),
+            error: Some(format!(
+                "read-only zero-diff guardrail failed; seat moved HEAD from {} to {head}",
+                council.repository.base
+            )),
+            completed_at: now(),
+        });
+    }
     let dirty = git(
         &workspace,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored",
+        ],
     )?;
     if !dirty.is_empty() {
         let changed: Vec<String> = dirty

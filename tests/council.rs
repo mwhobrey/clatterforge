@@ -156,7 +156,19 @@ fn setup_harness() -> Harness {
     fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(&codex_home).unwrap();
 
+    let empty_hooks = root.join("empty-hooks");
+    fs::create_dir_all(&empty_hooks).unwrap();
     git(&repo, &["init"]).unwrap();
+    git(
+        &repo,
+        &[
+            "config",
+            "core.hooksPath",
+            empty_hooks.to_str().expect("UTF-8 hooks path"),
+        ],
+    )
+    .unwrap();
+    fs::write(repo.join(".gitignore"), "ignored.log\n").unwrap();
     fs::write(repo.join("a.txt"), "stub-a").unwrap();
     fs::write(repo.join("test_contract.txt"), "stub-test").unwrap();
     fs::write(repo.join("contract.txt"), "acceptance-contract").unwrap();
@@ -703,6 +715,8 @@ fn partial_failure_retry_seat_and_quorum_continue_and_tamper_global_stop() {
 
     let repaired = councils.retry_seat(&c1.id, "agy-flaky", "alice").unwrap();
     assert_eq!(repaired.status, CouncilStatus::Round1Complete);
+    assert_eq!(repaired.prior_attempts.len(), 1);
+    assert_eq!(repaired.prior_attempts[0].seat_id, "agy-flaky");
 
     // Tampering with Round 1 artifact on disk must fail closed before Round 2.
     let r1_art_path = repaired.round1_runs[0]
@@ -758,4 +772,488 @@ fn partial_failure_retry_seat_and_quorum_continue_and_tamper_global_stop() {
     let q3 = councils.continue_with_quorum(&c3.id, "alice").unwrap();
     assert_eq!(q3.status, CouncilStatus::Round2Complete);
     assert_eq!(q3.round2_runs.len(), 2);
+}
+
+#[test]
+fn busy_lease_leaves_council_approved_and_reconcile_recovers_interrupted_running() {
+    let h = setup_harness();
+    add_preset(
+        &h,
+        "codex-seat",
+        codex_backend(&h, "gpt-5"),
+        vec!["a.txt".into()],
+    );
+    add_preset(
+        &h,
+        "grok-seat",
+        grok_backend("grok-code"),
+        vec!["a.txt".into()],
+    );
+    {
+        let presets = AgentPresets::open(&h.state).unwrap();
+        presets
+            .bind_agentlet(
+                "codex-seat",
+                "wf-impl",
+                Definition {
+                    schema_version: 1,
+                    id: "implementer".into(),
+                    version: 1,
+                    purpose: "Impl".into(),
+                    instructions: "Edit".into(),
+                    capability: Capability::EditApprovedFiles,
+                    completion_gate: false,
+                    require_review_evidence: false,
+                    error_grammars: Vec::new(),
+                },
+                "fixture",
+            )
+            .unwrap();
+    }
+    let mut workflows = Workflows::open(&h.state).unwrap();
+    workflows
+        .create_profile(
+            "p".into(),
+            builtin_router_config(&h.state),
+            vec![("wf-impl".into(), "Impl".into())],
+            2,
+            15_000,
+            "fixture".into(),
+        )
+        .unwrap();
+    let wf = workflows
+        .create("p", "Lease and reconcile".into(), "Pass".into())
+        .unwrap();
+
+    let mut councils = Councils::open(&h.state).unwrap();
+    let council = councils
+        .create_planning(
+            &wf.id,
+            &["codex-seat".into(), "grok-seat".into()],
+            2,
+            "alice",
+        )
+        .unwrap();
+    let d = councils.approval_digest(&council).unwrap();
+    councils.approve(&council.id, &d, "alice").unwrap();
+
+    // Hold the repository lease via another owner so council.run() fails before mutating status.
+    let identity = clatterforge::repository::Repository::inspect(&h.repo)
+        .unwrap()
+        .identity;
+    let owner = clatterforge::process::current_identity().unwrap();
+    let mut coord = Coordination::open(&h.state).unwrap();
+    coord.acquire(&identity, "other-task", &owner).unwrap();
+    assert!(councils.run(&council.id, "alice").is_err());
+    let still_approved = councils.get(&council.id).unwrap();
+    assert_eq!(
+        still_approved.status,
+        CouncilStatus::Approved,
+        "busy lease must not leave council stuck in round1_running"
+    );
+    coord.release(&identity, "other-task").unwrap();
+
+    // Simulate an interrupted running council (as if process crashed while holding lease):
+    let conn = rusqlite::Connection::open(h.state.join("state.sqlite")).unwrap();
+    let mut crashed = councils.get(&council.id).unwrap();
+    crashed.status = CouncilStatus::Round1Running;
+    crashed.revision += 1;
+    conn.execute(
+        "UPDATE agent_councils SET record=?2 WHERE id=?1",
+        rusqlite::params![crashed.id, serde_json::to_string(&crashed).unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+
+    // While council itself holds the lease, reconcile refuses until the lease is cleared.
+    coord.acquire(&identity, &council.id, &owner).unwrap();
+    assert!(councils.reconcile(&council.id, "alice").is_err());
+    coord.release(&identity, &council.id).unwrap();
+
+    let reconciled = councils.reconcile(&council.id, "alice").unwrap();
+    assert_eq!(reconciled.status, CouncilStatus::Unknown);
+
+    let closed = councils.close(&council.id, "alice").unwrap();
+    assert_eq!(closed.status, CouncilStatus::Closed);
+}
+
+#[test]
+fn promote_rejects_stale_assignment_and_16_cases_bypass_4k_objective_limit() {
+    let h = setup_harness();
+    add_preset(
+        &h,
+        "codex-many",
+        codex_backend(&h, "many-cases"),
+        vec!["a.txt".into()],
+    );
+    add_preset(
+        &h,
+        "grok-many",
+        grok_backend("many-cases"),
+        vec!["a.txt".into()],
+    );
+
+    let testgen_def = standard_testgen_definition();
+    let impl_def = Definition {
+        schema_version: 1,
+        id: "implementer".into(),
+        version: 1,
+        purpose: "Implement a.txt".into(),
+        instructions: "Edit a.txt cleanly".into(),
+        capability: Capability::EditApprovedFiles,
+        completion_gate: false,
+        require_review_evidence: false,
+        error_grammars: Vec::new(),
+    };
+    {
+        let mut presets = AgentPresets::open(&h.state).unwrap();
+        presets
+            .create(
+                "base-testgen",
+                h.repo.clone(),
+                codex_backend(&h, "gpt-5"),
+                vec!["test_contract.txt".into()],
+                vec!["contract.txt".into()],
+                council_worker().to_path_buf(),
+                vec!["--verify".into()],
+                15_000,
+                15_000,
+                None,
+                "fixture",
+            )
+            .unwrap();
+        presets
+            .bind_agentlet("base-testgen", "wf-testgen", testgen_def, "fixture")
+            .unwrap();
+        presets
+            .bind_agentlet("codex-many", "wf-impl", impl_def, "fixture")
+            .unwrap();
+    }
+
+    let mut workflows = Workflows::open(&h.state).unwrap();
+    workflows
+        .create_profile(
+            "many-cases-profile".into(),
+            builtin_router_config(&h.state),
+            vec![
+                ("wf-testgen".into(), "Write failing contract tests".into()),
+                ("wf-impl".into(), "Implement a.txt".into()),
+            ],
+            3,
+            15_000,
+            "fixture".into(),
+        )
+        .unwrap();
+
+    // Workflow 1: test stale-assignment rejection on promote().
+    let wf_stale = workflows
+        .create(
+            "many-cases-profile",
+            "Stale assignment check".into(),
+            "Pass".into(),
+        )
+        .unwrap();
+    let mut councils = Councils::open(&h.state).unwrap();
+    let c_stale = councils
+        .create_planning(
+            &wf_stale.id,
+            &["codex-many".into(), "grok-many".into()],
+            1,
+            "alice",
+        )
+        .unwrap();
+    let d_stale = councils.approval_digest(&c_stale).unwrap();
+    councils.approve(&c_stale.id, &d_stale, "alice").unwrap();
+    councils.run(&c_stale.id, "alice").unwrap();
+    workflows
+        .import_plan(
+            &wf_stale.id,
+            wf_stale.revision,
+            "manual override plan",
+            "alice",
+            "desktop_chat",
+        )
+        .unwrap();
+    assert!(
+        councils.promote(&c_stale.id, "alice").is_err(),
+        "promote must reject a workflow whose assignment changed after council creation"
+    );
+
+    // Workflow 2: 16 large (~400B) falsification cases must flow through promote -> testgen
+    // via agentlet::Input without hitting AgentSpec.objective's 4 KiB cap.
+    let wf = workflows
+        .create(
+            "many-cases-profile",
+            "Implement parser with 16 cases".into(),
+            "Pass".into(),
+        )
+        .unwrap();
+    let c_many = councils
+        .create_planning(
+            &wf.id,
+            &["codex-many".into(), "grok-many".into()],
+            2,
+            "alice",
+        )
+        .unwrap();
+    let d_many = councils.approval_digest(&c_many).unwrap();
+    councils.approve(&c_many.id, &d_many, "alice").unwrap();
+    let done_c = councils.run(&c_many.id, "alice").unwrap();
+    assert_eq!(done_c.status, CouncilStatus::Round2Complete);
+    assert_eq!(
+        done_c.dossier.as_ref().unwrap().falsification_cases.len(),
+        16
+    );
+
+    councils.promote(&c_many.id, "alice").unwrap();
+    let wf_after = workflows.get(&wf.id).unwrap();
+    let new_digest = wf_after.assignment.digest().unwrap();
+    let approved_wf = workflows
+        .approve(&wf.id, wf_after.revision, &new_digest, "alice")
+        .unwrap();
+    let ran_wf = workflows.run(&wf.id, approved_wf.revision).unwrap();
+    assert_eq!(
+        ran_wf.status,
+        AgentStatus::AwaitingReview,
+        "{:?}",
+        ran_wf.error
+    );
+    assert_eq!(
+        ran_wf.steps[0].result.as_ref().unwrap()["testgen_epoch_frozen"],
+        true
+    );
+}
+
+#[test]
+fn zero_diff_guardrail_catches_ignored_files_and_commits_and_agy_drops_skip_permissions() {
+    let h = setup_harness();
+    add_preset(
+        &h,
+        "agy-clean",
+        agy_backend("agy-model"),
+        vec!["a.txt".into()],
+    );
+    add_preset(
+        &h,
+        "grok-ignored",
+        grok_backend("ignored-writer"),
+        vec!["a.txt".into()],
+    );
+    add_preset(
+        &h,
+        "codex-commit",
+        codex_backend(&h, "commit-writer"),
+        vec!["a.txt".into()],
+    );
+    {
+        let presets = AgentPresets::open(&h.state).unwrap();
+        presets
+            .bind_agentlet(
+                "agy-clean",
+                "wf-impl",
+                Definition {
+                    schema_version: 1,
+                    id: "implementer".into(),
+                    version: 1,
+                    purpose: "Impl".into(),
+                    instructions: "Edit".into(),
+                    capability: Capability::EditApprovedFiles,
+                    completion_gate: false,
+                    require_review_evidence: false,
+                    error_grammars: Vec::new(),
+                },
+                "fixture",
+            )
+            .unwrap();
+    }
+    let mut workflows = Workflows::open(&h.state).unwrap();
+    workflows
+        .create_profile(
+            "p".into(),
+            builtin_router_config(&h.state),
+            vec![("wf-impl".into(), "Impl".into())],
+            2,
+            15_000,
+            "fixture".into(),
+        )
+        .unwrap();
+    let wf = workflows
+        .create(
+            "p",
+            "Check ignored and commit guardrails".into(),
+            "Pass".into(),
+        )
+        .unwrap();
+
+    let mut councils = Councils::open(&h.state).unwrap();
+    let c = councils
+        .create_planning(
+            &wf.id,
+            &[
+                "agy-clean".into(),
+                "grok-ignored".into(),
+                "codex-commit".into(),
+            ],
+            1,
+            "alice",
+        )
+        .unwrap();
+    let d = councils.approval_digest(&c).unwrap();
+    councils.approve(&c.id, &d, "alice").unwrap();
+    let partial = councils.run(&c.id, "alice").unwrap();
+    assert_eq!(partial.status, CouncilStatus::Round1Partial);
+
+    let agy_run = partial
+        .round1_runs
+        .iter()
+        .find(|r| r.seat_id == "agy-clean")
+        .unwrap();
+    assert_eq!(agy_run.status, "succeeded", "{:?}", agy_run.error);
+
+    let ignored_run = partial
+        .round1_runs
+        .iter()
+        .find(|r| r.seat_id == "grok-ignored")
+        .unwrap();
+    assert_eq!(ignored_run.status, "failed");
+    assert!(!ignored_run.zero_diff_passed);
+
+    let commit_run = partial
+        .round1_runs
+        .iter()
+        .find(|r| r.seat_id == "codex-commit")
+        .unwrap();
+    assert_eq!(commit_run.status, "failed");
+    assert!(!commit_run.zero_diff_passed);
+    assert!(
+        commit_run.error.as_deref().unwrap().contains("moved HEAD"),
+        "expected HEAD check failure, got: {:?}",
+        commit_run.error
+    );
+}
+
+#[test]
+fn local_ollama_stream_errors_and_missing_done_are_rejected_and_seat_ids_avoid_collisions() {
+    let h = setup_harness();
+
+    // Stream emits valid JSON content followed by an error frame without done=true.
+    let error_ollama = MockOllama::new(vec![]);
+    drop(error_ollama);
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let err_url = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
+    let handle = thread::spawn(move || {
+        while !stopping.load(Ordering::SeqCst) {
+            let Some(req) = server.recv_timeout(Duration::from_millis(10)).unwrap() else {
+                continue;
+            };
+            let body = match req.url() {
+                "/api/tags" => {
+                    json!({"models":[{"name":"gemma4:fixture","digest":"a".repeat(64)}]})
+                        .to_string()
+                }
+                "/api/chat" => {
+                    let report = json!({
+                        "schema_version": 1,
+                        "summary": "Partial",
+                        "assumptions_to_verify": [],
+                        "proposed_steps_or_findings": [],
+                        "risks": [],
+                        "falsification_cases": []
+                    })
+                    .to_string();
+                    format!(
+                        "{}\n{}\n",
+                        json!({"message":{"content":report},"done":false}),
+                        json!({"error":"simulated stream abort"})
+                    )
+                }
+                other => panic!("unexpected endpoint: {other}"),
+            };
+            let _ = req.respond(tiny_http::Response::from_string(body));
+        }
+    });
+
+    let clatterforge_bin = Path::new(env!("CARGO_BIN_EXE_clatterforge"));
+    let bad_local = AgentBackend::Local(
+        LocalAgentPolicy::inspect(
+            clatterforge_bin,
+            err_url,
+            "gemma4:fixture".into(),
+            Some("a".repeat(64)),
+        )
+        .unwrap(),
+    );
+
+    // Also test non-colliding fallback seat_ids for ["seat-2", "team.blue"] in both orders.
+    add_preset(
+        &h,
+        "seat-2",
+        codex_backend(&h, "gpt-5"),
+        vec!["a.txt".into()],
+    );
+    add_preset(&h, "team.blue", bad_local, vec!["a.txt".into()]);
+    {
+        let presets = AgentPresets::open(&h.state).unwrap();
+        presets
+            .bind_agentlet(
+                "seat-2",
+                "wf-impl",
+                Definition {
+                    schema_version: 1,
+                    id: "implementer".into(),
+                    version: 1,
+                    purpose: "Impl".into(),
+                    instructions: "Edit".into(),
+                    capability: Capability::EditApprovedFiles,
+                    completion_gate: false,
+                    require_review_evidence: false,
+                    error_grammars: Vec::new(),
+                },
+                "fixture",
+            )
+            .unwrap();
+    }
+    let mut workflows = Workflows::open(&h.state).unwrap();
+    workflows
+        .create_profile(
+            "p".into(),
+            builtin_router_config(&h.state),
+            vec![("wf-impl".into(), "Impl".into())],
+            2,
+            15_000,
+            "fixture".into(),
+        )
+        .unwrap();
+    let wf = workflows
+        .create("p", "Stream error & seat id test".into(), "Pass".into())
+        .unwrap();
+
+    let mut councils = Councils::open(&h.state).unwrap();
+    let c_order_a = councils
+        .create_planning(&wf.id, &["seat-2".into(), "team.blue".into()], 1, "alice")
+        .unwrap();
+    let ids_a: Vec<&str> = c_order_a.seats.iter().map(|s| s.seat_id.as_str()).collect();
+    assert_eq!(ids_a, vec!["seat-2", "seat-1"]);
+
+    let c_order_b = councils
+        .create_planning(&wf.id, &["team.blue".into(), "seat-2".into()], 1, "alice")
+        .unwrap();
+    let ids_b: Vec<&str> = c_order_b.seats.iter().map(|s| s.seat_id.as_str()).collect();
+    assert_eq!(ids_b, vec!["seat-1", "seat-2"]);
+
+    let d = councils.approval_digest(&c_order_a).unwrap();
+    councils.approve(&c_order_a.id, &d, "alice").unwrap();
+    let res = councils.run(&c_order_a.id, "alice").unwrap();
+    assert_eq!(res.status, CouncilStatus::Round1Partial);
+    let local_run = res
+        .round1_runs
+        .iter()
+        .find(|r| r.seat_id == "seat-1")
+        .unwrap();
+    assert_eq!(local_run.status, "failed");
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
 }

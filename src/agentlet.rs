@@ -226,6 +226,16 @@ impl Definition {
                     prompt.push_str(&format!("\n  {}. {}", idx + 1, grammar));
                 }
             }
+            if let Some(cases) = input.falsification_cases
+                && !cases.is_empty()
+            {
+                prompt.push_str(
+                    "\nREQUIRED COUNCIL FALSIFICATION CASES (cover each failure class in your tests alongside error_grammars):",
+                );
+                for (idx, case) in cases.iter().enumerate() {
+                    prompt.push_str(&format!("\n  {}. {}", idx + 1, case));
+                }
+            }
         }
         if self.require_review_evidence {
             prompt.push_str("\nREQUIRED REVIEW COVERAGE: review_context is immutable host evidence for this exact candidate. Inspect its full diff (inline_diff when complete, otherwise the artifact file) and every changed file. Git access inside the CLI is optional: use this host diff if Git fails. In your final JSON include review_evidence with coverage (complete, limited, or unavailable), candidate_tree, diff_digest (copy review_context.diff.hash), reviewed_files (every changed_files path you inspected), and limitations (an array of specific strings). Return completed ONLY with complete coverage and no limitations. If you cannot inspect all of the diff/files, return blocked or needs_work and describe the limitation; a passing test run is not a complete review. Example field: \"review_evidence\":{\"coverage\":\"complete\",\"candidate_tree\":\"copy from review_context\",\"diff_digest\":\"copy from review_context.diff.hash\",\"reviewed_files\":[],\"limitations\":[]}.");
@@ -245,6 +255,8 @@ pub struct Input<'a> {
     pub prior_context: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_context: Option<&'a ReviewContext>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub falsification_cases: Option<&'a [String]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

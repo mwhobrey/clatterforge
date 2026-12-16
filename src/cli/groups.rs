@@ -522,7 +522,9 @@ pub enum CouncilCmd {
     Run { council: String },
     /// Promote a completed Mode A planning council dossier into the workflow's operator_plan.
     Promote { council: String },
-    /// Close a finished or abandoned council.
+    /// Reconcile an interrupted running council (whose process/lease is confirmed cleared) as unknown.
+    Reconcile { council: String },
+    /// Close a finished, failed, unknown, or abandoned council.
     Close { council: String },
     /// Explicitly retry a single failed seat in a partial round.
     RetrySeat {
@@ -552,6 +554,7 @@ pub fn handle_council(ctx: &CliContext, args: &CouncilArgs) -> Result<()> {
         }
         CouncilCmd::Run { council } => helpers::run_council_run(ctx, council),
         CouncilCmd::Promote { council } => helpers::run_council_promote(ctx, council),
+        CouncilCmd::Reconcile { council } => helpers::run_council_reconcile(ctx, council),
         CouncilCmd::Close { council } => helpers::run_council_close(ctx, council),
         CouncilCmd::RetrySeat { council, seat } => {
             helpers::run_council_retry_seat(ctx, council, seat)

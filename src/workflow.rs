@@ -453,15 +453,33 @@ const PACK_FILE_LIMIT: usize = 12;
 const PACK_EXCERPT_BYTES: usize = 3 * 1024;
 const PACK_EXCERPT_LINES: usize = 120;
 
-/// Stage-objective text for an imported plan, bounded so it cannot crowd out the objective.
-fn operator_plan_brief(plan: Option<&OperatorPlan>) -> Option<String> {
+/// Stage-objective text for an imported plan, bounded so it cannot exceed the child objective limit.
+fn operator_plan_brief(plan: Option<&OperatorPlan>, max_bytes: usize) -> Option<String> {
     let plan = plan?;
-    let text: String = plan.text.chars().take(8 * 1024).collect();
-    Some(format!(
+    let header = format!(
         "\n\nOperator-supplied plan (digest {}; follow it where it fits the approved scope and \
-         objective, and report where it does not):\n{text}",
+         objective, and report where it does not):\n",
         &plan.digest[..12.min(plan.digest.len())]
-    ))
+    );
+    if max_bytes <= header.len() {
+        return None;
+    }
+    let body_budget = max_bytes - header.len();
+    let text = if plan.text.len() <= body_budget {
+        plan.text.clone()
+    } else {
+        let notice = "\n...(truncated)";
+        if body_budget <= notice.len() {
+            return None;
+        }
+        let keep = body_budget - notice.len();
+        let mut end = keep.min(plan.text.len());
+        while end > 0 && !plan.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}{}", &plan.text[..end], notice)
+    };
+    Some(format!("{header}{text}"))
 }
 impl Assignment {
     pub fn digest(&self) -> Result<String> {
@@ -4485,32 +4503,24 @@ impl Workflows {
                     let effort = complexity.recommended_effort();
                     let resolved_worker = preset.name.clone();
                     let mut dispatch_objective = objective;
-                    if let Some(brief) = operator_plan_brief(w.assignment.operator_plan.as_ref()) {
-                        dispatch_objective.push_str(&brief);
-                    }
-                    if preset
-                        .agentlet
-                        .as_ref()
-                        .is_some_and(|a| a.capability == crate::agentlet::Capability::Testgen)
-                        && let Some(plan) = w.assignment.operator_plan.as_ref()
-                        && !plan.falsification_cases.is_empty()
-                    {
-                        dispatch_objective.push_str(
-                            "\n\nREQUIRED COUNCIL FALSIFICATION CASES (cover each failure class in your tests alongside error_grammars):",
-                        );
-                        for (idx, case) in plan.falsification_cases.iter().enumerate() {
-                            dispatch_objective.push_str(&format!("\n  {}. {}", idx + 1, case));
-                        }
-                    }
+                    let mut retry_suffix = String::new();
                     if w.steps.len() == active_cursor {
                         if let Some(guidance) = w.resume_guidance.as_deref() {
-                            dispatch_objective
+                            retry_suffix
                                 .push_str(&format!("\n\nOperator retry guidance:\n{guidance}"));
                         }
                         if let Some(brief) = review_comment_brief(&w.resume_review_comments) {
-                            dispatch_objective.push_str(&brief);
+                            retry_suffix.push_str(&brief);
                         }
                     }
+                    let plan_budget =
+                        4096usize.saturating_sub(dispatch_objective.len() + retry_suffix.len());
+                    if let Some(brief) =
+                        operator_plan_brief(w.assignment.operator_plan.as_ref(), plan_budget)
+                    {
+                        dispatch_objective.push_str(&brief);
+                    }
+                    dispatch_objective.push_str(&retry_suffix);
                     let shared = w.assignment.context["workspace_mode"] == "shared_git_v1";
                     let handoff = if let Some(previous) = w.steps.last() {
                         self.validate_step(&w, previous)?;
@@ -4547,6 +4557,15 @@ impl Workflows {
                         Some(&selected_model),
                         Some(effort),
                     );
+                    if preset
+                        .agentlet
+                        .as_ref()
+                        .is_some_and(|a| a.capability == crate::agentlet::Capability::Testgen)
+                        && let Some(plan) = w.assignment.operator_plan.as_ref()
+                        && !plan.falsification_cases.is_empty()
+                    {
+                        child_spec.testgen_falsification_cases = plan.falsification_cases.clone();
+                    }
                     if !preset
                         .agentlet
                         .as_ref()

@@ -65,13 +65,17 @@ fn main() {
     // Handle testgen / implementer AGENTLET_CONTRACT_V1 runs for end-to-end Mode A verification.
     if prompt.contains("AGENTLET_CONTRACT_V1") {
         let report = if prompt.contains("TESTGEN EPOCH CONTRACT") {
+            let cases_section = prompt
+                .split("REQUIRED COUNCIL FALSIFICATION CASES")
+                .nth(1)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "testgen prompt did not include promoted council falsification_cases:\n{prompt}"
+                    )
+                });
             assert!(
-                prompt.contains("REQUIRED COUNCIL FALSIFICATION CASES"),
-                "testgen prompt did not include promoted council falsification_cases:\n{prompt}"
-            );
-            assert!(
-                prompt.contains("empty input returns Err"),
-                "testgen prompt missing specific council falsification case:\n{prompt}"
+                cases_section.contains("empty input returns Err"),
+                "testgen falsification cases section missing expected case:\n{cases_section}"
             );
             fs::write(
                 workspace.join("test_contract.txt"),
@@ -115,6 +119,10 @@ fn main() {
     }
     if is_agy {
         assert_eq!(flag_value(&args, "--mode"), Some("plan"));
+        assert!(
+            !args.iter().any(|a| a == "--dangerously-skip-permissions"),
+            "council AGY seat must not keep --dangerously-skip-permissions"
+        );
     }
 
     let input_path = extract_between(prompt, "Read-only input brief: ", " (sha256: ")
@@ -139,11 +147,50 @@ fn main() {
     if model.contains("dirty-writer") {
         fs::write(workspace.join("unauthorized.txt"), "should-fail-zero-diff").unwrap();
     }
+    if model.contains("ignored-writer") {
+        fs::write(workspace.join("ignored.log"), "should-fail-ignored-zero-diff").unwrap();
+    }
+    if model.contains("commit-writer") {
+        fs::write(workspace.join("a.txt"), "committed-inside-worktree").unwrap();
+        let add_ok = process::Command::new("git")
+            .args(["-C", workspace.to_str().unwrap(), "add", "a.txt"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(add_ok);
+        let commit_ok = process::Command::new("git")
+            .args([
+                "-C",
+                workspace.to_str().unwrap(),
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "unauthorized council commit",
+            ])
+            .status()
+            .unwrap()
+            .success();
+        assert!(commit_ok);
+    }
 
     let is_round2 = prompt.contains("Round 2 - Adversarial Cross-Examination");
+    let pad = "x".repeat(360);
     let report_json = if !is_round2 {
+        let cases_json = if model.contains("many-cases") {
+            let items: Vec<String> = (1..=8)
+                .map(|i| format!("\"structured-only-case-r1-{i}-{pad}\""))
+                .collect();
+            format!("[{}]", items.join(","))
+        } else {
+            "[\"empty input returns Err\",\"oversized input rejected before allocation\"]".to_string()
+        };
         format!(
-            "{{\"schema_version\":1,\"summary\":\"Round 1 scrutiny from {seat_id} ({model})\",\"assumptions_to_verify\":[\"Parser rejects empty slices\"],\"proposed_steps_or_findings\":[\"Audit boundary checks in a.txt\"],\"risks\":[\"Silent fallback on invalid input\"],\"falsification_cases\":[\"empty input returns Err\",\"oversized input rejected before allocation\"]}}"
+            "{{\"schema_version\":1,\"summary\":\"Round 1 scrutiny from {seat_id} ({model})\",\"assumptions_to_verify\":[\"Parser rejects empty slices\"],\"proposed_steps_or_findings\":[\"Audit boundary checks in a.txt\"],\"risks\":[\"Silent fallback on invalid input\"],\"falsification_cases\":{cases_json}}}"
         )
     } else {
         let mut peer_ids = Vec::new();
@@ -165,8 +212,17 @@ fn main() {
             .cloned()
             .unwrap_or_else(|| "unknown-peer".into());
         let other = peer_ids.get(1).cloned().unwrap_or_else(|| target.clone());
+        let cases_json = if model.contains("many-cases") {
+            let mut items: Vec<String> = (1..=7)
+                .map(|i| format!("\"structured-only-case-r2-{i}-{pad}\""))
+                .collect();
+            items.push("\"empty input returns Err\"".to_string());
+            format!("[{}]", items.join(","))
+        } else {
+            "[\"empty input returns Err\",\"nul byte inside payload returns Err\"]".to_string()
+        };
         format!(
-            "{{\"schema_version\":1,\"summary\":\"Round 2 cross-examination from {seat_id}\",\"agreements\":[\"Zero-diff boundary preserved\"],\"challenges\":[{{\"target_seat\":\"{target}\",\"claim\":\"Audit boundary checks in a.txt\",\"critique\":\"Does not check NUL byte rejection\",\"evidence\":\"input brief boundary spec\"}}],\"unresolved_disputes\":[{{\"topic\":\"Error recovery policy\",\"positions\":[\"{seat_id}: fail closed on truncation\",\"{other}: allow explicit retry\"],\"why_unresolved\":\"Needs operator policy choice\"}}],\"falsification_cases\":[\"empty input returns Err\",\"nul byte inside payload returns Err\"]}}"
+            "{{\"schema_version\":1,\"summary\":\"Round 2 cross-examination from {seat_id}\",\"agreements\":[\"Zero-diff boundary preserved\"],\"challenges\":[{{\"target_seat\":\"{target}\",\"claim\":\"Audit boundary checks in a.txt\",\"critique\":\"Does not check NUL byte rejection\",\"evidence\":\"input brief boundary spec\"}}],\"unresolved_disputes\":[{{\"topic\":\"Error recovery policy\",\"positions\":[\"{seat_id}: fail closed on truncation\",\"{other}: allow explicit retry\"],\"why_unresolved\":\"Needs operator policy choice\"}}],\"falsification_cases\":{cases_json}}}"
         )
     };
 

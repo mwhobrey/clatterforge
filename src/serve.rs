@@ -4153,6 +4153,7 @@ mod tests {
             sandbox: None,
             worker_env: None,
             workspace_setup: None,
+            testgen_falsification_cases: Vec::new(),
         };
         let backend = crate::agents::AgentBackend::Local(
             crate::agents::LocalAgentPolicy::inspect(

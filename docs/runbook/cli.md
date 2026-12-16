@@ -118,11 +118,12 @@ clforge resume --reason "clear"
 clforge reconcile <TASK>
 
 # 10. Read-only multi-model Council (Planning or Review)
-clforge council create --workflow <WORKFLOW> --seat project-codex=auditor --seat project-local=falsifier --rounds 2
+clforge council create --workflow <WORKFLOW> --seat project-codex=auditor --seat project-local=falsifier --rounds 2 --by "Your name"
 clforge council show <COUNCIL>
-clforge council approve <COUNCIL> --digest <APPROVAL_DIGEST>
-clforge council run <COUNCIL>
-clforge council promote <COUNCIL>   # imports dossier + falsification_cases into operator_plan
+clforge council approve <COUNCIL> --digest <APPROVAL_DIGEST> --by "Your name"
+clforge council run <COUNCIL> --by "Your name"
+clforge council promote <COUNCIL> --by "Your name"   # imports dossier + falsification_cases into operator_plan
+clforge council reconcile <COUNCIL> --by "Your name" # marks an interrupted running council as unknown once lease is cleared
 ```
 
 ### Guardrails

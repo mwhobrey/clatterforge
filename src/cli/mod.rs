@@ -638,6 +638,7 @@ mod tests {
                 vec!["clforge", "council", "approve", "c-1", "--digest", "abc"],
                 vec!["clforge", "council", "run", "c-1"],
                 vec!["clforge", "council", "promote", "c-1"],
+                vec!["clforge", "council", "reconcile", "c-1"],
                 vec!["clforge", "council", "close", "c-1"],
                 vec!["clforge", "council", "retry-seat", "c-1", "--seat", "s1"],
                 vec!["clforge", "council", "continue", "c-1", "--quorum"],
