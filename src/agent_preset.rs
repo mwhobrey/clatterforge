@@ -58,6 +58,12 @@ pub struct AgentPreset {
     /// Commands that make a fresh worktree buildable before the worker starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_setup: Option<crate::agents::WorkspaceSetup>,
+    /// Optional explicit context window limit (tokens) for this preset's routed models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u32>,
+    /// Optional explicit output token reservation for this preset's routed models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_limit: Option<u32>,
 }
 
 /// Plain variable names, at most 32 of them.
@@ -128,6 +134,8 @@ impl AgentPreset {
                 passthrough: self.env_passthrough.clone(),
             }),
             workspace_setup: self.workspace_setup.clone(),
+            context_files: Vec::new(),
+            context_allocation: None,
             testgen_falsification_cases: Vec::new(),
         }
     }
@@ -416,6 +424,8 @@ impl AgentPresets {
             sandbox: None,
             env_passthrough: Vec::new(),
             workspace_setup: None,
+            context_limit: None,
+            output_limit: None,
         };
         self.connection.execute(
             "INSERT INTO agent_presets VALUES (?1, ?2)",
@@ -450,6 +460,47 @@ impl AgentPresets {
             "UPDATE agent_presets SET record=?2 WHERE name=?1",
             params![preset.name, serde_json::to_string(&preset)?],
         )?;
+        Ok(preset)
+    }
+
+    /// Sets or clears explicit model context/output window limits (in tokens) used during
+    /// routing and pre-dispatch context allocation.
+    pub fn set_window(
+        &self,
+        name: &str,
+        context_limit: Option<u32>,
+        output_limit: Option<u32>,
+    ) -> Result<AgentPreset> {
+        let mut preset = self.get(name)?;
+        if let Some(ctx) = context_limit {
+            ensure!(
+                (1024..=2_000_000).contains(&ctx),
+                "context_limit must be 1024..=2000000 tokens"
+            );
+        }
+        if let Some(out) = output_limit {
+            ensure!(
+                (128..=262_144).contains(&out),
+                "output_limit must be 128..=262144 tokens"
+            );
+        }
+        if let (Some(ctx), Some(out)) = (context_limit, output_limit) {
+            ensure!(
+                out < ctx,
+                "output_limit ({out}) must be strictly smaller than context_limit ({ctx})"
+            );
+        }
+        preset.context_limit = context_limit;
+        preset.output_limit = output_limit;
+        let rows = self.connection.execute(
+            "UPDATE agent_presets SET record=?2 WHERE name=?1",
+            params![preset.name, serde_json::to_string(&preset)?],
+        )?;
+        ensure!(
+            rows == 1,
+            "agent preset '{}' disappeared before window update could persist",
+            preset.name
+        );
         Ok(preset)
     }
 

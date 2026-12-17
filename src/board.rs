@@ -663,6 +663,77 @@ pub fn render_detail(detail: &Detail) -> String {
     if let Some(err) = &detail.task_error {
         out.push_str(&format!("task error: {err}\n"));
     }
+    if let Some(wf) = &detail.workflow {
+        if let Some(warnings) = wf.get("acceptance_warnings").and_then(|v| v.as_array())
+            && !warnings.is_empty()
+        {
+            out.push_str("acceptance warnings:\n");
+            for w in warnings {
+                if let Some(text) = w.as_str() {
+                    out.push_str(&format!("  ! {text}\n"));
+                }
+            }
+        }
+        if let Some(tg) = wf.get("task_graph").filter(|v| !v.is_null())
+            && let Some(nodes) = tg.get("nodes").and_then(|v| v.as_array())
+        {
+            out.push_str(&format!("task graph ({} node(s)):\n", nodes.len()));
+            for n in nodes {
+                let id = n["id"].as_str().unwrap_or("?");
+                let status = n["status"].as_str().unwrap_or("pending");
+                let title = n["title"].as_str().unwrap_or("");
+                let deps: Vec<&str> = n["depends_on"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                    .unwrap_or_default();
+                let dep_note = if deps.is_empty() {
+                    String::new()
+                } else {
+                    format!("  depends={}", deps.join(","))
+                };
+                out.push_str(&format!("  - [{status}] {id}: {title}{dep_note}\n"));
+            }
+        }
+        if let Some(checklist) = wf.get("human_review_checklist").and_then(|v| v.as_array())
+            && !checklist.is_empty()
+        {
+            out.push_str("human review checklist:\n");
+            for item in checklist {
+                if let Some(label) = item.get("label").and_then(|v| v.as_str()) {
+                    out.push_str(&format!("  [ ] {label}\n"));
+                }
+            }
+        }
+        if let Some(steps) = wf.get("steps").and_then(|v| v.as_array()) {
+            let mut printed_header = false;
+            for s in steps {
+                let node_id = s.get("node_id").and_then(|v| v.as_str());
+                let alloc = s.get("context_allocation").filter(|v| !v.is_null());
+                if node_id.is_some() || alloc.is_some() {
+                    if !printed_header {
+                        out.push_str("stage context:\n");
+                        printed_header = true;
+                    }
+                    let worker = s["worker"].as_str().unwrap_or("?");
+                    let node_str = node_id.unwrap_or("-");
+                    let ctx_str = alloc
+                        .map(|a| {
+                            format!(
+                                "{}/{} tok (limit={}, via {})",
+                                a["used_input_tokens"],
+                                a["available_input_tokens"],
+                                a["context_limit"],
+                                a["token_method"].as_str().unwrap_or("?")
+                            )
+                        })
+                        .unwrap_or_else(|| "none".into());
+                    out.push_str(&format!(
+                        "  - worker={worker}  node={node_str}  context={ctx_str}\n"
+                    ));
+                }
+            }
+        }
+    }
     match (&detail.reviewer, detail.accepted, detail.reviewed_at) {
         (Some(who), Some(accepted), Some(at)) => out.push_str(&format!(
             "review:     {} by {who} at {at} (ms epoch)\n",

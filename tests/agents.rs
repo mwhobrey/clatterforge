@@ -107,6 +107,8 @@ fn spec(repo: &Path, objective: &str) -> AgentSpec {
         sandbox: None,
         worker_env: None,
         workspace_setup: None,
+        context_files: Vec::new(),
+        context_allocation: None,
         testgen_falsification_cases: Vec::new(),
     }
 }

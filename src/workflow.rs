@@ -415,6 +415,10 @@ pub struct Assignment {
     /// plans are not serialized, which keeps existing assignment digests unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator_plan: Option<OperatorPlan>,
+    /// Optional human-review-only checklist items (#87) shown at review time and never passed
+    /// to workers as acceptance criteria.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub human_review_checklist: Vec<crate::task_graph::HumanChecklistItem>,
 }
 
 /// An operator-supplied planning stage. Reviewer/operator input, not host evidence:
@@ -428,6 +432,9 @@ pub struct OperatorPlan {
     pub imported_at: u64,
     /// Where the operator says the plan came from, e.g. `desktop_chat`. Descriptive only.
     pub source: String,
+    /// Optional host-validated `TaskGraph` DAG produced by `task plan decompose` or JSON import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_graph: Option<crate::task_graph::TaskGraph>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub falsification_cases: Vec<String>,
 }
@@ -453,7 +460,7 @@ const PACK_FILE_LIMIT: usize = 12;
 const PACK_EXCERPT_BYTES: usize = 3 * 1024;
 const PACK_EXCERPT_LINES: usize = 120;
 
-/// Stage-objective text for an imported plan, bounded so it cannot exceed the child objective limit.
+/// Stage-objective text for an imported plan, bounded so it cannot exceed the child objective cap.
 fn operator_plan_brief(plan: Option<&OperatorPlan>, max_bytes: usize) -> Option<String> {
     let plan = plan?;
     let header = format!(
@@ -2411,7 +2418,604 @@ pub fn plan_next_decision(w: &Workflow) -> Decision {
     plan_next_decision_with_scoreboard(w, &empty)
 }
 
+fn is_node_step_complete(profile: &Profile, step: &Step) -> bool {
+    if is_quota_exhausted_step(step) || is_deferred_step(step) {
+        return false;
+    }
+    if is_testgen_step(profile, step) {
+        return is_testgen_contract_established(profile, step);
+    }
+    step.result.as_ref().is_some_and(|r| {
+        r["execution_outcome"] == "succeeded"
+            && r["execution_failed"] != true
+            && !matches!(
+                r["agentlet_result"]["outcome"].as_str(),
+                Some("needs_work" | "deferred" | "blocked")
+            )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_fitting_worker_and_model(
+    profile: &Profile,
+    workspace: &Path,
+    preferred_preset: AgentPreset,
+    preferred_model: String,
+    objective: &str,
+    acceptance: &str,
+    editable_files: &[String],
+    explicit_context_files: &[String],
+    ranked_paths: &[String],
+    require_exact_scope: bool,
+    prior_steps: &[Step],
+    allow_http_tokenize: bool,
+) -> Result<(AgentPreset, String, crate::context_alloc::ContextAllocation)> {
+    let is_review = preferred_preset
+        .agentlet
+        .as_ref()
+        .is_some_and(|a| a.capability == crate::agentlet::Capability::Review);
+    let primary =
+        crate::context_alloc::allocate_context(crate::context_alloc::ContextAllocationInput {
+            workspace,
+            preset: &preferred_preset,
+            model: &preferred_model,
+            inference_config: Some(&profile.inference),
+            objective,
+            acceptance,
+            editable_files: if is_review { &[] } else { editable_files },
+            explicit_context_files,
+            verification_files: &preferred_preset.verification_files,
+            candidate_scope: &profile.scope(),
+            ranked_paths,
+            allow_http_tokenize,
+        })?;
+    if is_review || primary.fits {
+        return Ok((preferred_preset, preferred_model, primary));
+    }
+
+    let quota = QuotaExhaustionHistory::from_steps(profile, prior_steps);
+    let mut candidates: Vec<(
+        ModelTier,
+        u32,
+        AgentPreset,
+        String,
+        crate::context_alloc::ContextAllocation,
+    )> = Vec::new();
+    let preferred_agentlet_key = preferred_preset
+        .agentlet
+        .as_ref()
+        .map(|a| (a.id.clone(), a.version, a.capability));
+
+    for worker in &profile.workers {
+        if worker
+            .preset
+            .agentlet
+            .as_ref()
+            .is_some_and(|a| a.capability == crate::agentlet::Capability::Review)
+        {
+            continue;
+        }
+        if worker
+            .preset
+            .agentlet
+            .as_ref()
+            .map(|a| (a.id.clone(), a.version, a.capability))
+            != preferred_agentlet_key
+        {
+            continue;
+        }
+        if require_exact_scope {
+            if worker.preset.allowed_files != preferred_preset.allowed_files {
+                continue;
+            }
+        } else if !editable_files
+            .iter()
+            .all(|f| worker.preset.allowed_files.iter().any(|a| a == f))
+            || editable_files.iter().any(|f| {
+                worker
+                    .preset
+                    .verification_files
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case(f))
+            })
+        {
+            continue;
+        }
+        let models = worker.preset.effective_allowed_models();
+        let list = if models.is_empty() {
+            vec![worker.preset.backend.model().to_string()]
+        } else {
+            models
+        };
+        for model in list {
+            if quota.is_pair_exhausted(worker.preset.backend.target(), &model) {
+                continue;
+            }
+            if worker.preset.name == preferred_preset.name && model == preferred_model {
+                continue;
+            }
+            let alloc = crate::context_alloc::allocate_context(
+                crate::context_alloc::ContextAllocationInput {
+                    workspace,
+                    preset: &worker.preset,
+                    model: &model,
+                    inference_config: Some(&profile.inference),
+                    objective,
+                    acceptance,
+                    editable_files,
+                    explicit_context_files,
+                    verification_files: &worker.preset.verification_files,
+                    candidate_scope: &profile.scope(),
+                    ranked_paths,
+                    allow_http_tokenize,
+                },
+            )?;
+            if alloc.fits {
+                let tier = ModelTier::infer(worker.preset.backend.target(), &model);
+                candidates.push((
+                    tier,
+                    alloc.context_limit,
+                    worker.preset.clone(),
+                    model,
+                    alloc,
+                ));
+            }
+        }
+    }
+
+    candidates.sort_by_key(|(tier, ctx, _, _, _)| (*tier, *ctx));
+    if let Some((_, _, preset, model, alloc)) = candidates.into_iter().next() {
+        return Ok((preset, model, alloc));
+    }
+
+    let strict_overflow = matches!(
+        preferred_preset.backend,
+        crate::agents::AgentBackend::Local(_)
+    ) || preferred_preset.context_limit.is_some()
+        || !require_exact_scope;
+    if !strict_overflow {
+        return Ok((preferred_preset, preferred_model, primary));
+    }
+
+    anyhow::bail!(
+        "{}",
+        primary
+            .overflow_reason
+            .unwrap_or_else(|| "editable files exceed every approved worker context window".into())
+    )
+}
+
+fn fit_dispatch_decision_context(w: &Workflow, decision: Decision) -> Decision {
+    let Decision::Dispatch {
+        worker,
+        model,
+        objective,
+        acceptance,
+        mut rationale,
+        node_id,
+    } = decision
+    else {
+        return decision;
+    };
+    let Some(base) = w
+        .assignment
+        .profile
+        .workers
+        .iter()
+        .find(|wk| wk.preset.name == worker)
+    else {
+        return Decision::Dispatch {
+            worker,
+            model,
+            objective,
+            acceptance,
+            rationale,
+            node_id,
+        };
+    };
+    if base
+        .preset
+        .agentlet
+        .as_ref()
+        .is_some_and(|a| a.capability == crate::agentlet::Capability::Review)
+    {
+        return Decision::Dispatch {
+            worker,
+            model,
+            objective,
+            acceptance,
+            rationale,
+            node_id,
+        };
+    }
+
+    let node_opt = node_id.as_deref().and_then(|nid| {
+        w.assignment
+            .operator_plan
+            .as_ref()
+            .and_then(|p| p.task_graph.as_ref())
+            .and_then(|g| g.nodes.iter().find(|n| n.id == nid))
+    });
+    let editable_files = node_opt
+        .map(|n| n.allowed_files.clone())
+        .unwrap_or_else(|| base.preset.allowed_files.clone());
+    let context_files = node_opt
+        .map(|n| n.context_files.clone())
+        .unwrap_or_default();
+    let initial_model = model
+        .clone()
+        .unwrap_or_else(|| base.preset.backend.model().to_string());
+    let active_cursor = w.resume_step_cursor.min(w.steps.len());
+
+    match select_fitting_worker_and_model(
+        &w.assignment.profile,
+        &w.assignment.profile.repository.checkout,
+        base.preset.clone(),
+        initial_model.clone(),
+        &objective,
+        &acceptance,
+        &editable_files,
+        &context_files,
+        &[],
+        node_opt.is_none(),
+        &w.steps[active_cursor..],
+        false,
+    ) {
+        Ok((chosen_preset, chosen_model, _alloc)) => {
+            if chosen_preset.name != worker || chosen_model != initial_model {
+                rationale.push_str(&format!(
+                    " [context-window escalation from '{worker}'/'{initial_model}' to '{}'/'{}']",
+                    chosen_preset.name, chosen_model
+                ));
+                if rationale.len() > 2048 {
+                    let mut end = 2040;
+                    while end > 0 && !rationale.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    rationale.truncate(end);
+                }
+            }
+            Decision::Dispatch {
+                worker: chosen_preset.name,
+                model: Some(chosen_model),
+                objective,
+                acceptance,
+                rationale,
+                node_id,
+            }
+        }
+        Err(err) => Decision::Escalate {
+            reason: format!("Context allocation failed before dispatch: {err:#}"),
+        },
+    }
+}
+
+fn plan_next_graph_decision(
+    w: &Workflow,
+    graph: &crate::task_graph::TaskGraph,
+    scoreboard: &crate::routing_metrics::CliModelScoreboard,
+) -> Decision {
+    let profile = &w.assignment.profile;
+    let effective_max_steps = w.effective_max_steps();
+    let active_cursor = w.resume_step_cursor.min(w.steps.len());
+    let active_steps = &w.steps[active_cursor..];
+
+    let completed_nodes: BTreeSet<String> = w
+        .steps
+        .iter()
+        .filter(|s| is_node_step_complete(profile, s))
+        .filter_map(|s| s.node_id.clone())
+        .collect();
+
+    if let Some(last) = active_steps.last() {
+        let last_outcome = last
+            .result
+            .as_ref()
+            .and_then(|r| r["agentlet_result"]["outcome"].as_str());
+        if last_outcome == Some("blocked") {
+            return Decision::Escalate {
+                reason: format!(
+                    "Specialist '{}' reported blocked on stage {}.",
+                    last.worker,
+                    w.steps.len()
+                ),
+            };
+        }
+        if let Some(deadlock) = detect_repeated_verifier_deadlock(active_steps) {
+            return Decision::Escalate { reason: deadlock };
+        }
+        // Repair a failed node in place before starting downstream nodes.
+        if let Some(last_nid) = last.node_id.as_deref()
+            && !completed_nodes.contains(last_nid)
+            && !is_deferred_step(last)
+            && let Some(node) = graph.nodes.iter().find(|n| n.id == last_nid)
+        {
+            if w.steps.len() >= effective_max_steps {
+                return Decision::Escalate {
+                    reason: format!(
+                        "Workflow step budget ({effective_max_steps}) exhausted while repairing task node '{last_nid}'."
+                    ),
+                };
+            }
+            let matching = crate::task_graph::matching_implementers(profile, node);
+            let preferred = matching
+                .iter()
+                .find(|wk| wk.preset.name == last.worker)
+                .copied()
+                .or_else(|| matching.first().copied());
+            if let Some(base) = preferred
+                && let Ok((preset, model, _complexity, score)) =
+                    resolve_dispatch_target_with_context(
+                        profile,
+                        &base.preset.name,
+                        None,
+                        &w.assignment.objective,
+                        &node.objective,
+                        &node.acceptance,
+                        active_steps,
+                        &w.archived_steps,
+                        scoreboard,
+                    )
+            {
+                let mut stage_obj = format!(
+                    "[Task node '{}' ({}): editable files: {}]\n\n{}",
+                    node.id,
+                    node.title,
+                    node.allowed_files.join(", "),
+                    node.objective.trim()
+                );
+                if stage_obj.len() > 2048 {
+                    let mut end = 2048;
+                    while end > 0 && !stage_obj.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    stage_obj.truncate(end);
+                }
+                let tier = ModelTier::infer(preset.backend.target(), &model);
+                return Decision::Dispatch {
+                    worker: preset.name.clone(),
+                    model: Some(model.clone()),
+                    objective: stage_obj,
+                    acceptance: node.acceptance.clone(),
+                    rationale: format!(
+                        "builtin:router-v1 repairing task node '{}' with '{}' ({}, {:?} tier, weight={:.2})",
+                        node.id, preset.name, model, tier, score.learned_weight
+                    ),
+                    node_id: Some(node.id.clone()),
+                };
+            }
+            return Decision::Escalate {
+                reason: format!("Unable to resolve repair worker for task node '{last_nid}'."),
+            };
+        }
+    }
+
+    // Advance downstream ready nodes whenever execution succeeded (even if the project-wide
+    // verifier has not passed yet because remaining nodes still need to run). Once every
+    // node in the graph has executed, repair any failing final verification in place.
+    let ordered = match graph.topological_order() {
+        Ok(nodes) => nodes,
+        Err(err) => {
+            return Decision::Escalate {
+                reason: format!("Invalid TaskGraph ordering: {err:#}"),
+            };
+        }
+    };
+
+    if let Some(next_node) = ordered.into_iter().find(|node| {
+        !completed_nodes.contains(&node.id)
+            && node
+                .depends_on
+                .iter()
+                .all(|dep| completed_nodes.contains(dep))
+    }) {
+        if w.steps.len() >= effective_max_steps {
+            return Decision::Escalate {
+                reason: format!(
+                    "Step budget ({effective_max_steps}) exhausted before ready task node '{}'.",
+                    next_node.id
+                ),
+            };
+        }
+        let matching = crate::task_graph::matching_implementers(profile, next_node);
+        let base = next_node
+            .target_tier
+            .and_then(|req_tier| {
+                matching
+                    .iter()
+                    .find(|wk| wk.preset.effective_tier() == req_tier)
+                    .copied()
+            })
+            .or_else(|| matching.first().copied());
+        let Some(base) = base else {
+            return Decision::Escalate {
+                reason: format!(
+                    "No approved worker covers task node '{}' allowed_files {:?}.",
+                    next_node.id, next_node.allowed_files
+                ),
+            };
+        };
+        if let Ok((preset, model, complexity, score)) = resolve_dispatch_target_with_context(
+            profile,
+            &base.preset.name,
+            None,
+            &w.assignment.objective,
+            &next_node.objective,
+            &next_node.acceptance,
+            active_steps,
+            &w.archived_steps,
+            scoreboard,
+        ) {
+            let prior_note = if completed_nodes.is_empty() {
+                String::new()
+            } else {
+                let done_list: Vec<&str> = completed_nodes.iter().map(String::as_str).collect();
+                format!(" Completed task nodes: {}.", done_list.join(", "))
+            };
+            let mut stage_obj = format!(
+                "[Task node '{}' ({}): editable files: {}.{}]\n\n{}",
+                next_node.id,
+                next_node.title,
+                next_node.allowed_files.join(", "),
+                prior_note,
+                next_node.objective.trim()
+            );
+            if stage_obj.len() > 2048 {
+                let mut end = 2048;
+                while end > 0 && !stage_obj.is_char_boundary(end) {
+                    end -= 1;
+                }
+                stage_obj.truncate(end);
+            }
+            return Decision::Dispatch {
+                worker: preset.name.clone(),
+                model: Some(model.clone()),
+                objective: stage_obj,
+                acceptance: next_node.acceptance.clone(),
+                rationale: format!(
+                    "builtin:router-v1 dispatching task node '{}' ({}, {}, effort={}, weight={:.2})",
+                    next_node.id,
+                    preset.name,
+                    model,
+                    complexity.recommended_effort().as_str(),
+                    score.learned_weight
+                ),
+                node_id: Some(next_node.id.clone()),
+            };
+        }
+        return Decision::Escalate {
+            reason: format!("Unable to resolve worker for task node '{}'.", next_node.id),
+        };
+    }
+
+    // All nodes have executed at least once. If the latest candidate still failed independent
+    // verification (or an agentlet requested needs_work), repair that failing stage before
+    // running completion gates or finishing.
+    if let Some(last) = active_steps.last()
+        && let Some(last_nid) = last.node_id.as_deref()
+        && (last
+            .result
+            .as_ref()
+            .is_some_and(|r| r["verification_outcome"] != "succeeded")
+            || !completed_nodes.contains(last_nid))
+        && !is_testgen_step(profile, last)
+        && let Some(node) = graph.nodes.iter().find(|n| n.id == last_nid)
+    {
+        if w.steps.len() >= effective_max_steps {
+            return Decision::Escalate {
+                reason: format!(
+                    "Workflow step budget ({effective_max_steps}) exhausted while repairing task node '{last_nid}'."
+                ),
+            };
+        }
+        let matching = crate::task_graph::matching_implementers(profile, node);
+        let preferred = matching
+            .iter()
+            .find(|wk| wk.preset.name == last.worker)
+            .copied()
+            .or_else(|| matching.first().copied());
+        if let Some(base) = preferred
+            && let Ok((preset, model, _complexity, score)) = resolve_dispatch_target_with_context(
+                profile,
+                &base.preset.name,
+                None,
+                &w.assignment.objective,
+                &node.objective,
+                &node.acceptance,
+                active_steps,
+                &w.archived_steps,
+                scoreboard,
+            )
+        {
+            let mut stage_obj = format!(
+                "[Task node '{}' ({}): editable files: {}]\n\n{}",
+                node.id,
+                node.title,
+                node.allowed_files.join(", "),
+                node.objective.trim()
+            );
+            if stage_obj.len() > 2048 {
+                let mut end = 2048;
+                while end > 0 && !stage_obj.is_char_boundary(end) {
+                    end -= 1;
+                }
+                stage_obj.truncate(end);
+            }
+            let tier = ModelTier::infer(preset.backend.target(), &model);
+            return Decision::Dispatch {
+                worker: preset.name.clone(),
+                model: Some(model.clone()),
+                objective: stage_obj,
+                acceptance: node.acceptance.clone(),
+                rationale: format!(
+                    "builtin:router-v1 repairing task node '{}' with '{}' ({}, {:?} tier, weight={:.2})",
+                    node.id, preset.name, model, tier, score.learned_weight
+                ),
+                node_id: Some(node.id.clone()),
+            };
+        }
+        return Decision::Escalate {
+            reason: format!("Unable to resolve repair worker for task node '{last_nid}'."),
+        };
+    }
+
+    // All task graph nodes completed and verified; run any required completion-gate reviewers, then finish.
+    let pending_gates = pending_agentlet_gates(w);
+    if let Some(gate_name) = pending_gates.first() {
+        if w.steps.len() >= effective_max_steps {
+            return Decision::Escalate {
+                reason: format!(
+                    "Step budget ({effective_max_steps}) exhausted before required completion gate '{gate_name}'."
+                ),
+            };
+        }
+        if let Some(reviewer) = profile
+            .workers
+            .iter()
+            .find(|wk| &wk.preset.name == gate_name)
+        {
+            let quota = QuotaExhaustionHistory::from_steps(profile, active_steps);
+            let model = select_model_excluding_quota(
+                &reviewer.preset,
+                reviewer.preset.effective_tier(),
+                &[],
+                &quota,
+            );
+            return Decision::Dispatch {
+                worker: reviewer.preset.name.clone(),
+                model: Some(model.clone()),
+                objective: format!(
+                    "Review completed TaskGraph candidate against objective: {}",
+                    w.assignment.objective
+                ),
+                acceptance: w.assignment.acceptance.clone(),
+                rationale: format!(
+                    "builtin:router-v1 routing completed TaskGraph to completion gate '{}' ({})",
+                    reviewer.preset.name, model
+                ),
+                node_id: None,
+            };
+        }
+    }
+
+    Decision::Finish {
+        summary: format!(
+            "Completed all {} TaskGraph node(s) across {} stage(s) with independent verification.",
+            graph.nodes.len(),
+            w.steps.len()
+        ),
+    }
+}
+
 pub fn plan_next_decision_with_scoreboard(
+    w: &Workflow,
+    scoreboard: &crate::routing_metrics::CliModelScoreboard,
+) -> Decision {
+    let raw = plan_next_decision_inner(w, scoreboard);
+    fit_dispatch_decision_context(w, raw)
+}
+
+fn plan_next_decision_inner(
     w: &Workflow,
     scoreboard: &crate::routing_metrics::CliModelScoreboard,
 ) -> Decision {
@@ -2464,6 +3068,18 @@ pub fn plan_next_decision_with_scoreboard(
                 .map(|worker| worker.preset.allowed_files.clone())
         })
         .collect();
+
+    if !active_steps.last().is_some_and(is_quota_exhausted_step)
+        && !active_steps.last().is_some_and(is_deferred_step)
+        && pending_deferred_obligations(profile, &w.steps).is_empty()
+        && let Some(graph) = w
+            .assignment
+            .operator_plan
+            .as_ref()
+            .and_then(|p| p.task_graph.as_ref())
+    {
+        return plan_next_graph_decision(w, graph, scoreboard);
+    }
 
     // 1. Initial step (or freshly resumed workflow with no steps in the new resume window yet):
     if active_steps.is_empty() {
@@ -2588,6 +3204,7 @@ pub fn plan_next_decision_with_scoreboard(
                     model,
                     score.learned_weight
                 ),
+                node_id: None,
             };
         }
     }
@@ -2632,6 +3249,7 @@ pub fn plan_next_decision_with_scoreboard(
                 objective: stage_objective,
                 acceptance: w.assignment.acceptance.clone(),
                 rationale: format!("builtin:router-v1 {reason}"),
+                node_id: last.node_id.clone(),
             };
         }
         return Decision::Escalate {
@@ -2779,6 +3397,7 @@ pub fn plan_next_decision_with_scoreboard(
                     model,
                     complexity.as_str()
                 ),
+                node_id: None,
             };
         }
     } else if last_exec_ok
@@ -2834,6 +3453,7 @@ pub fn plan_next_decision_with_scoreboard(
                     model,
                     complexity.as_str()
                 ),
+                node_id: deferred_step.node_id.clone(),
             };
         }
     }
@@ -2890,6 +3510,7 @@ pub fn plan_next_decision_with_scoreboard(
                     model,
                     complexity.as_str()
                 ),
+                node_id: None,
             };
         }
     }
@@ -2937,6 +3558,7 @@ pub fn plan_next_decision_with_scoreboard(
                         "builtin:router-v1 routing verified candidate to mandatory completion gate '{}' ({})",
                         reviewer.preset.name, model
                     ),
+                    node_id: None,
                 };
             }
         }
@@ -3075,6 +3697,7 @@ pub fn plan_next_decision_with_scoreboard(
                 effort.as_str(),
                 score.learned_weight
             ),
+            node_id: last.node_id.clone(),
         };
     }
 
@@ -3101,6 +3724,8 @@ pub enum Decision {
         objective: String,
         acceptance: String,
         rationale: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_id: Option<String>,
     },
     Finish {
         summary: String,
@@ -3127,6 +3752,10 @@ pub struct Step {
     pub files: BTreeMap<String, Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<Checkpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_allocation: Option<crate::context_alloc::ContextAllocation>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchivedWorkflowStep {
@@ -3488,13 +4117,32 @@ impl Workflows {
         allowed_files: Option<Vec<String>>,
         timeouts: TimeoutOverrides,
     ) -> Result<Workflow> {
-        self.create_with_id_and_overrides(
+        self.create_with_options(
+            profile,
+            objective,
+            acceptance,
+            allowed_files,
+            timeouts,
+            Vec::new(),
+        )
+    }
+    pub fn create_with_options(
+        &mut self,
+        profile: &str,
+        objective: String,
+        acceptance: String,
+        allowed_files: Option<Vec<String>>,
+        timeouts: TimeoutOverrides,
+        human_review_checklist: Vec<crate::task_graph::HumanChecklistItem>,
+    ) -> Result<Workflow> {
+        self.create_with_id_and_options(
             profile,
             objective,
             acceptance,
             uuid::Uuid::new_v4().to_string(),
             allowed_files,
             timeouts,
+            human_review_checklist,
         )
     }
     pub(crate) fn create_with_id(
@@ -3532,6 +4180,27 @@ impl Workflows {
         allowed_files: Option<Vec<String>>,
         timeouts: TimeoutOverrides,
     ) -> Result<Workflow> {
+        self.create_with_id_and_options(
+            profile,
+            objective,
+            acceptance,
+            id,
+            allowed_files,
+            timeouts,
+            Vec::new(),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_with_id_and_options(
+        &mut self,
+        profile: &str,
+        objective: String,
+        acceptance: String,
+        id: String,
+        allowed_files: Option<Vec<String>>,
+        timeouts: TimeoutOverrides,
+        human_review_checklist: Vec<crate::task_graph::HumanChecklistItem>,
+    ) -> Result<Workflow> {
         uuid::Uuid::parse_str(&id)?;
         ensure!(
             !objective.trim().is_empty()
@@ -3540,6 +4209,7 @@ impl Workflows {
                 && acceptance.len() <= 4096,
             "bounded objective/acceptance required"
         );
+        crate::task_graph::validate_human_checklist(&human_review_checklist)?;
         let mut profile = self.profile(profile)?;
         if let Some(files) = allowed_files {
             let mut cleaned = Vec::new();
@@ -3618,6 +4288,7 @@ impl Workflows {
                 objective,
                 acceptance,
                 operator_plan: None,
+                human_review_checklist,
             },
             approval: None,
             review: None,
@@ -3672,9 +4343,9 @@ impl Workflows {
             Ok(())
         })
     }
-    /// Imports an operator-written plan (for example from a desktop chat) into a workflow
-    /// that is still awaiting approval. It becomes part of the assignment, so the approval
-    /// that follows binds to its digest; importing again replaces it.
+    /// Imports an operator-written plan (either Markdown text or a JSON `TaskGraph`) into a
+    /// workflow that is still awaiting approval. It becomes part of the assignment, so approval
+    /// binds to its digest; importing again replaces it.
     pub fn import_plan(
         &mut self,
         id: &str,
@@ -3721,13 +4392,62 @@ impl Workflows {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b':'),
             "plan source must be a short label such as desktop_chat"
         );
-        let plan = OperatorPlan {
-            text: text.to_string(),
-            digest: crate::digest(text.as_bytes()),
-            imported_by: by.trim().to_string(),
-            imported_at: now(),
-            source: source.to_string(),
-            falsification_cases,
+        let current = self.get(id)?;
+        ensure!(
+            current.status == AgentStatus::AwaitingApproval,
+            "a plan can only be imported while the workflow awaits approval"
+        );
+        let (plan, graph_checklist) = if text.starts_with('{') {
+            let graph: crate::task_graph::TaskGraph =
+                serde_json::from_str(text).context("invalid JSON TaskGraph plan")?;
+            let ranked_paths: Vec<String> = crate::repo_index::suggest_files_for_objective(
+                &self.root,
+                &current.assignment.profile,
+                &current.assignment.objective,
+                &current.assignment.acceptance,
+                16,
+            )
+            .map(|r| r.matched.into_iter().map(|m| m.path).collect())
+            .unwrap_or_default();
+            let report = crate::task_graph::validate_task_graph(
+                &graph,
+                &current.assignment.profile,
+                &current.assignment.profile.repository.checkout,
+                &ranked_paths,
+            );
+            ensure!(
+                report.valid,
+                "TaskGraph validation failed:\n{}",
+                report.format_errors()
+            );
+            let rendered = graph.render_markdown();
+            let digest = graph.digest()?;
+            let checklist = graph.human_review_checklist.clone();
+            (
+                OperatorPlan {
+                    text: rendered,
+                    digest,
+                    imported_by: by.trim().to_string(),
+                    imported_at: now(),
+                    source: source.to_string(),
+                    task_graph: Some(graph),
+                    falsification_cases,
+                },
+                checklist,
+            )
+        } else {
+            (
+                OperatorPlan {
+                    text: text.to_string(),
+                    digest: crate::digest(text.as_bytes()),
+                    imported_by: by.trim().to_string(),
+                    imported_at: now(),
+                    source: source.to_string(),
+                    task_graph: None,
+                    falsification_cases,
+                },
+                Vec::new(),
+            )
         };
         self.change(id, revision, "workflow_plan_imported", |w| {
             ensure!(
@@ -3735,8 +4455,79 @@ impl Workflows {
                 "a plan can only be imported while the workflow awaits approval"
             );
             w.assignment.operator_plan = Some(plan);
+            w.assignment
+                .human_review_checklist
+                .retain(|item| item.source.as_deref() == Some("operator"));
+            if !graph_checklist.is_empty() {
+                crate::task_graph::merge_human_checklist(
+                    &mut w.assignment.human_review_checklist,
+                    &graph_checklist,
+                )?;
+            }
             Ok(())
         })
+    }
+
+    /// Runs a read-only supervised pre-approval decomposition loop (#113), binding the validated
+    /// `TaskGraph` and extracted `human_review_checklist` into `workflow.assignment`.
+    pub fn decompose(
+        &mut self,
+        id: &str,
+        revision: u64,
+        preset_name: &str,
+        max_attempts: usize,
+        by: &str,
+    ) -> Result<(Workflow, crate::task_graph::DecomposeOutcome)> {
+        ensure!(!by.trim().is_empty(), "operator identifier required");
+        let w = self.get(id)?;
+        ensure!(
+            w.status == AgentStatus::AwaitingApproval,
+            "decomposition requires an awaiting_approval workflow"
+        );
+        ensure!(
+            w.revision == revision,
+            "revision conflict: expected {revision}, got {}",
+            w.revision
+        );
+        let preset = AgentPresets::open(&self.root)?
+            .get(preset_name.trim())
+            .context("unknown decomposer agent preset")?;
+        let outcome = crate::task_graph::decompose_workflow(&self.root, &w, &preset, max_attempts)?;
+        match &outcome {
+            crate::task_graph::DecomposeOutcome::Validated { graph, .. } => {
+                let checklist = graph.human_review_checklist.clone();
+                let plan = OperatorPlan {
+                    text: graph.render_markdown(),
+                    digest: graph.digest()?,
+                    imported_by: by.trim().to_string(),
+                    imported_at: now(),
+                    source: format!("decomposer:{}", preset.name),
+                    task_graph: Some(graph.clone()),
+                    falsification_cases: Vec::new(),
+                };
+                let updated = self.change(id, revision, "workflow_decomposed", |w| {
+                    ensure!(
+                        w.status == AgentStatus::AwaitingApproval,
+                        "decomposition requires an awaiting_approval workflow"
+                    );
+                    w.assignment.operator_plan = Some(plan);
+                    w.assignment
+                        .human_review_checklist
+                        .retain(|item| item.source.as_deref() == Some("operator"));
+                    if !checklist.is_empty() {
+                        crate::task_graph::merge_human_checklist(
+                            &mut w.assignment.human_review_checklist,
+                            &checklist,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                Ok((updated, outcome))
+            }
+            crate::task_graph::DecomposeOutcome::Failed { error, .. } => {
+                anyhow::bail!("{error}")
+            }
+        }
     }
 
     /// A copyable, bounded briefing for planning outside the host (for example in a desktop
@@ -4319,12 +5110,24 @@ impl Workflows {
                 reasoning: Some(false),
             };
             request.validate()?;
-            let decision = if is_builtin_router(&w.assignment.profile.inference) {
+            let has_task_graph = w
+                .assignment
+                .operator_plan
+                .as_ref()
+                .and_then(|p| p.task_graph.as_ref())
+                .is_some();
+            let builtin_router = is_builtin_router(&w.assignment.profile.inference);
+            let decision = if builtin_router || has_task_graph {
                 let d = plan_next_decision_with_scoreboard(&w, &scoreboard);
                 let request_digest = crate::digest(&serde_json::to_vec(&request)?);
                 let response_digest = crate::digest(&serde_json::to_vec(&d)?);
+                let prefix = if builtin_router {
+                    "builtin-step"
+                } else {
+                    "task-graph-step"
+                };
                 let record = DecisionRecord {
-                    job_id: format!("builtin-step-{}", w.decisions.len() + 1),
+                    job_id: format!("{prefix}-{}", w.decisions.len() + 1),
                     request_digest,
                     response_digest,
                     decision: Some(d.clone()),
@@ -4477,6 +5280,7 @@ impl Workflows {
                     objective,
                     acceptance,
                     rationale,
+                    node_id,
                 } => {
                     ensure!(
                         !rationale.trim().is_empty() && rationale.len() <= 2048,
@@ -4488,7 +5292,7 @@ impl Workflows {
                         "worker dispatch budget exhausted"
                     );
                     let active_cursor = w.resume_step_cursor.min(w.steps.len());
-                    let (preset, selected_model, complexity, _) =
+                    let (mut preset, mut selected_model, complexity, _) =
                         resolve_dispatch_target_with_context(
                             &w.assignment.profile,
                             &worker,
@@ -4500,8 +5304,34 @@ impl Workflows {
                             &w.archived_steps,
                             &scoreboard,
                         )?;
+                    let node_opt = node_id
+                        .as_deref()
+                        .map(|nid| {
+                            w.assignment
+                                .operator_plan
+                                .as_ref()
+                                .and_then(|p| p.task_graph.as_ref())
+                                .and_then(|g| g.nodes.iter().find(|n| n.id == nid))
+                                .with_context(|| format!("unknown TaskGraph node '{nid}'"))
+                        })
+                        .transpose()?;
+                    if let Some(node) = node_opt {
+                        ensure!(
+                            !node.allowed_files.is_empty()
+                                && node.allowed_files.iter().all(|f| {
+                                    preset.allowed_files.iter().any(|allowed| allowed == f)
+                                        && !preset
+                                            .verification_files
+                                            .iter()
+                                            .any(|v| v.eq_ignore_ascii_case(f))
+                                }),
+                            "TaskGraph node '{}' allowed_files {:?} is outside worker '{}' approved scope",
+                            node.id,
+                            node.allowed_files,
+                            preset.name
+                        );
+                    }
                     let effort = complexity.recommended_effort();
-                    let resolved_worker = preset.name.clone();
                     let mut dispatch_objective = objective;
                     let mut retry_suffix = String::new();
                     if w.steps.len() == active_cursor {
@@ -4515,12 +5345,65 @@ impl Workflows {
                     }
                     let plan_budget =
                         4096usize.saturating_sub(dispatch_objective.len() + retry_suffix.len());
-                    if let Some(brief) =
-                        operator_plan_brief(w.assignment.operator_plan.as_ref(), plan_budget)
+                    if node_opt.is_none()
+                        && let Some(brief) =
+                            operator_plan_brief(w.assignment.operator_plan.as_ref(), plan_budget)
                     {
                         dispatch_objective.push_str(&brief);
                     }
                     dispatch_objective.push_str(&retry_suffix);
+                    if dispatch_objective.len() > 4096 {
+                        let mut end = 4096;
+                        while end > 0 && !dispatch_objective.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        dispatch_objective.truncate(end);
+                    }
+
+                    let editable_for_alloc = node_opt
+                        .map(|n| n.allowed_files.clone())
+                        .unwrap_or_else(|| preset.allowed_files.clone());
+                    let context_for_alloc = node_opt
+                        .map(|n| n.context_files.clone())
+                        .unwrap_or_default();
+                    let context_workspace = w
+                        .steps
+                        .last()
+                        .and_then(|prev| {
+                            Agents::open(&self.root)
+                                .ok()
+                                .and_then(|a| a.task(&prev.task_id).ok())
+                        })
+                        .map(|t| t.assignment.workspace)
+                        .filter(|p| p.exists())
+                        .unwrap_or_else(|| w.assignment.profile.repository.checkout.clone());
+                    let ranked_paths: Vec<String> = crate::repo_index::suggest_files_for_objective(
+                        &self.root,
+                        &w.assignment.profile,
+                        &dispatch_objective,
+                        &acceptance,
+                        16,
+                    )
+                    .map(|r| r.matched.into_iter().map(|m| m.path).collect())
+                    .unwrap_or_default();
+                    let allow_tok = matches!(preset.backend, crate::agents::AgentBackend::Local(_));
+                    let (fit_preset, fit_model, context_alloc) = select_fitting_worker_and_model(
+                        &w.assignment.profile,
+                        &context_workspace,
+                        preset,
+                        selected_model,
+                        &dispatch_objective,
+                        &acceptance,
+                        &editable_for_alloc,
+                        &context_for_alloc,
+                        &ranked_paths,
+                        node_opt.is_none(),
+                        &w.steps[active_cursor..],
+                        allow_tok,
+                    )?;
+                    preset = fit_preset;
+                    selected_model = fit_model;
+                    let resolved_worker = preset.name.clone();
                     let shared = w.assignment.context["workspace_mode"] == "shared_git_v1";
                     let handoff = if let Some(previous) = w.steps.last() {
                         self.validate_step(&w, previous)?;
@@ -4531,7 +5414,7 @@ impl Workflows {
                                 .clone()
                                 .context("missing prior evidence")?,
                             context: serde_json::to_string(
-                                &json!({"overall_objective":w.assignment.objective,"overall_acceptance":w.assignment.acceptance,"operator_guidance":w.resume_guidance,"review_comments":w.resume_review_comments,"operator_plan_digest":w.assignment.operator_plan.as_ref().map(|p|&p.digest),"previous_stage":previous.result,"routing_rationale":rationale}),
+                                &json!({"overall_objective":w.assignment.objective,"overall_acceptance":w.assignment.acceptance,"operator_guidance":w.resume_guidance,"review_comments":w.resume_review_comments,"operator_plan_digest":w.assignment.operator_plan.as_ref().map(|p|&p.digest),"previous_stage":previous.result,"routing_rationale":rationale,"node_id":node_id}),
                             )?,
                             files: if shared {
                                 BTreeMap::new()
@@ -4544,7 +5427,7 @@ impl Workflows {
                             source_task: w.id.clone(),
                             evidence_digest: w.assignment.digest()?,
                             context: serde_json::to_string(
-                                &json!({"overall_objective":w.assignment.objective,"overall_acceptance":w.assignment.acceptance,"operator_guidance":w.resume_guidance,"review_comments":w.resume_review_comments,"operator_plan_digest":w.assignment.operator_plan.as_ref().map(|p|&p.digest),"routing_rationale":rationale}),
+                                &json!({"overall_objective":w.assignment.objective,"overall_acceptance":w.assignment.acceptance,"operator_guidance":w.resume_guidance,"review_comments":w.resume_review_comments,"operator_plan_digest":w.assignment.operator_plan.as_ref().map(|p|&p.digest),"routing_rationale":rationale,"node_id":node_id}),
                             )?,
                             files: BTreeMap::new(),
                         })
@@ -4557,6 +5440,11 @@ impl Workflows {
                         Some(&selected_model),
                         Some(effort),
                     );
+                    if let Some(node) = node_opt {
+                        child_spec.allowed_files = node.allowed_files.clone();
+                        child_spec.context_files = node.context_files.clone();
+                    }
+                    child_spec.context_allocation = Some(context_alloc.clone());
                     if preset
                         .agentlet
                         .as_ref()
@@ -4627,6 +5515,8 @@ impl Workflows {
                             result: None,
                             files: BTreeMap::new(),
                             checkpoint: None,
+                            node_id: node_id.clone(),
+                            context_allocation: Some(context_alloc.clone()),
                         });
                         w.phase = "executing".into();
                         Ok(())
@@ -4873,7 +5763,7 @@ impl Workflows {
                         && verif_outcome == "failed"
                         && agentlet_completed
                         && (!testgen_files_present || verifier_changed_contract);
-                    let result = json!({"status":d.status,"execution_outcome":task.execution.as_ref().map(|r|&r.outcome),"verification_outcome":task.verification.as_ref().map(|r|&r.outcome),"verification_exit_code":task.verification.as_ref().and_then(|r|r.exit_code),"verification_stdout":bounded_artifact(&task.verification.as_ref().unwrap().stdout.artifact,2048)?,"verification_stderr":bounded_artifact(&task.verification.as_ref().unwrap().stderr.artifact,2048)?,"agent_summary":if let Some(report)=&task.agentlet_result {report.summary.clone()} else {bounded_artifact(&task.execution.as_ref().unwrap().stdout.artifact,4096)?},"agentlet_result":task.agentlet_result,"review_context":task.review_context,"patch":task.patch,"checkpoint":checkpoint,"backend":task.assignment.backend.target(),"model":task.assignment.spec.model,"tier":selected_tier.as_str(),"complexity":complexity.as_str(),"effort":effort.as_str(),"testgen_epoch_frozen":testgen_epoch_frozen,"testgen_vacuous_pass":testgen_vacuous_pass,"testgen_contract_incomplete":testgen_contract_incomplete});
+                    let result = json!({"status":d.status,"execution_outcome":task.execution.as_ref().map(|r|&r.outcome),"verification_outcome":task.verification.as_ref().map(|r|&r.outcome),"verification_exit_code":task.verification.as_ref().and_then(|r|r.exit_code),"verification_stdout":bounded_artifact(&task.verification.as_ref().unwrap().stdout.artifact,2048)?,"verification_stderr":bounded_artifact(&task.verification.as_ref().unwrap().stderr.artifact,2048)?,"agent_summary":if let Some(report)=&task.agentlet_result {report.summary.clone()} else {bounded_artifact(&task.execution.as_ref().unwrap().stdout.artifact,4096)?},"agentlet_result":task.agentlet_result,"review_context":task.review_context,"patch":task.patch,"checkpoint":checkpoint,"backend":task.assignment.backend.target(),"model":task.assignment.spec.model,"tier":selected_tier.as_str(),"complexity":complexity.as_str(),"effort":effort.as_str(),"testgen_epoch_frozen":testgen_epoch_frozen,"testgen_vacuous_pass":testgen_vacuous_pass,"testgen_contract_incomplete":testgen_contract_incomplete,"node_id":node_id,"context_allocation":context_alloc});
                     let evidence = agents.evidence_digest(&task)?;
                     let updated = self.update(id, "worker_evidence_recorded", |w| {
                         let s = w.steps.last_mut().unwrap();
@@ -4922,6 +5812,30 @@ impl Workflows {
                         pending_deferred_obligations(&w.assignment.profile, &w.steps).is_empty(),
                         "cannot finish while a deferred cross-scope obligation remains unresolved"
                     );
+                    if let Some(graph) = w
+                        .assignment
+                        .operator_plan
+                        .as_ref()
+                        .and_then(|p| p.task_graph.as_ref())
+                    {
+                        let completed_nodes: BTreeSet<String> = w
+                            .steps
+                            .iter()
+                            .filter(|s| is_node_step_complete(&w.assignment.profile, s))
+                            .filter_map(|s| s.node_id.clone())
+                            .collect();
+                        let incomplete: Vec<&str> = graph
+                            .nodes
+                            .iter()
+                            .filter(|n| !completed_nodes.contains(&n.id))
+                            .map(|n| n.id.as_str())
+                            .collect();
+                        ensure!(
+                            incomplete.is_empty(),
+                            "cannot finish while TaskGraph node(s) remain incomplete: {}",
+                            incomplete.join(", ")
+                        );
+                    }
                     ensure!(
                         pending_agentlet_gates(&w).is_empty(),
                         "required agentlet review missing, failing, or stale for the current candidate"
@@ -5438,8 +6352,74 @@ impl Workflows {
         } else {
             None
         };
+        let wf_verified = matches!(
+            w.status,
+            AgentStatus::AwaitingReview | AgentStatus::Accepted
+        );
+        let mut latest_by_node: std::collections::BTreeMap<&str, &Step> =
+            std::collections::BTreeMap::new();
+        for s in &w.steps {
+            if let Some(nid) = s.node_id.as_deref() {
+                latest_by_node.insert(nid, s);
+            }
+        }
+        let completed_nodes: BTreeSet<String> = latest_by_node
+            .iter()
+            .filter(|(_, s)| {
+                is_node_step_complete(&w.assignment.profile, s)
+                    && (wf_verified
+                        || s.result
+                            .as_ref()
+                            .is_some_and(|r| r["verification_outcome"] == "succeeded")
+                        || w.steps.last().is_some_and(|l| l.task_id != s.task_id))
+            })
+            .map(|(nid, _)| (*nid).to_string())
+            .collect();
+        let failed_nodes: BTreeSet<String> = latest_by_node
+            .iter()
+            .filter(|(_, s)| is_step_failed(s))
+            .map(|(nid, _)| (*nid).to_string())
+            .collect();
+        let task_graph_view = w
+            .assignment
+            .operator_plan
+            .as_ref()
+            .and_then(|p| p.task_graph.as_ref())
+            .map(|graph| {
+                let nodes: Vec<Value> = graph
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        let node_status = if completed_nodes.contains(&n.id) {
+                            "completed"
+                        } else if failed_nodes.contains(&n.id) {
+                            "failed"
+                        } else {
+                            "pending"
+                        };
+                        json!({
+                            "id": n.id,
+                            "title": n.title,
+                            "status": node_status,
+                            "depends_on": n.depends_on,
+                            "allowed_files": n.allowed_files,
+                            "context_files": n.context_files,
+                            "worker": n.worker,
+                            "target_tier": n.target_tier,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "schema_version": graph.schema_version,
+                    "digest": graph.digest().ok(),
+                    "summary": graph.summary,
+                    "nodes": nodes,
+                })
+            });
+        let acceptance_warnings =
+            crate::task_graph::flag_unverifiable_acceptance(&w.assignment.acceptance);
         d.workflow = Some(
-            json!({"phase":phase,"acceptance":w.assignment.acceptance,"planner_progress":planner_progress,"planner_model":w.assignment.profile.inference.target(&w.assignment.profile.inference.default_target)?.model,"decisions":w.decisions,"git_reads":w.git_reads,"steps":w.steps.iter().map(|s|json!({"worker":s.worker,"task_id":s.task_id,"evidence_digest":s.evidence_digest,"checkpoint":s.checkpoint,"result":s.result})).collect::<Vec<_>>(),"archived_steps":w.archived_steps,"resume_guidance":w.resume_guidance,"operator_plan":w.assignment.operator_plan.as_ref().map(|p|json!({"stage":"plan","supplied_by":"operator","source":p.source,"digest":p.digest,"imported_by":p.imported_by,"imported_at":p.imported_at,"bytes":p.text.len()})),"protected_files":w.assignment.profile.workers.first().map(|worker| &worker.preset.verification_files),"agentlets":w.assignment.profile.workers.iter().filter_map(|worker|worker.preset.agentlet.as_ref().map(|a|json!({"worker":worker.preset.name,"definition":a}))).collect::<Vec<_>>(),"pending_agentlet_gates":pending_agentlet_gates(&w),"events":self.events(id)?,"summary":w.summary}),
+            json!({"phase":phase,"acceptance":w.assignment.acceptance,"acceptance_warnings":acceptance_warnings,"human_review_checklist":w.assignment.human_review_checklist,"task_graph":task_graph_view,"planner_progress":planner_progress,"planner_model":w.assignment.profile.inference.target(&w.assignment.profile.inference.default_target)?.model,"decisions":w.decisions,"git_reads":w.git_reads,"steps":w.steps.iter().map(|s|json!({"worker":s.worker,"task_id":s.task_id,"node_id":s.node_id,"context_allocation":s.context_allocation,"evidence_digest":s.evidence_digest,"checkpoint":s.checkpoint,"result":s.result})).collect::<Vec<_>>(),"archived_steps":w.archived_steps,"resume_guidance":w.resume_guidance,"operator_plan":w.assignment.operator_plan.as_ref().map(|p|json!({"stage":"plan","supplied_by":"operator","source":p.source,"digest":p.digest,"imported_by":p.imported_by,"imported_at":p.imported_at,"bytes":p.text.len()})),"protected_files":w.assignment.profile.workers.first().map(|worker| &worker.preset.verification_files),"agentlets":w.assignment.profile.workers.iter().filter_map(|worker|worker.preset.agentlet.as_ref().map(|a|json!({"worker":worker.preset.name,"definition":a}))).collect::<Vec<_>>(),"pending_agentlet_gates":pending_agentlet_gates(&w),"events":self.events(id)?,"summary":w.summary}),
         );
         Ok(d)
     }
@@ -5748,6 +6728,8 @@ mod tests {
             result: Some(json!({"status": "needs_work", "verification_outcome": "failed"})),
             files: BTreeMap::new(),
             checkpoint: None,
+            node_id: None,
+            context_allocation: None,
         };
         assert_eq!(
             classify_task(
@@ -5809,6 +6791,8 @@ mod tests {
             sandbox: None,
             env_passthrough: Vec::new(),
             workspace_setup: None,
+            context_limit: None,
+            output_limit: None,
         };
         let mk_repo = || Repository {
             checkout: dir.path().to_path_buf(),
@@ -5863,6 +6847,8 @@ mod tests {
             })),
             files: BTreeMap::new(),
             checkpoint: None,
+            node_id: None,
+            context_allocation: None,
         };
         let (_, model1, tier1, _) =
             select_quota_fallback(&single_cli_profile, std::slice::from_ref(&step1), &step1)
@@ -5884,6 +6870,8 @@ mod tests {
             })),
             files: BTreeMap::new(),
             checkpoint: None,
+            node_id: None,
+            context_allocation: None,
         };
         let (_, model2, tier2, _) =
             select_quota_fallback(&single_cli_profile, &[step1.clone(), step2.clone()], &step2)
@@ -5937,6 +6925,8 @@ mod tests {
             })),
             files: BTreeMap::new(),
             checkpoint: None,
+            node_id: None,
+            context_allocation: None,
         };
         let (chosen, chosen_model, chosen_tier, _) = select_quota_fallback(
             &multi_cli_profile,
@@ -5963,6 +6953,8 @@ mod tests {
             })),
             files: BTreeMap::new(),
             checkpoint: None,
+            node_id: None,
+            context_allocation: None,
         };
         let (chosen2, model2, tier2, _) = select_quota_fallback(
             &multi_cli_profile,
@@ -6025,6 +7017,8 @@ mod tests {
             })),
             files: BTreeMap::new(),
             checkpoint: None,
+            node_id: None,
+            context_allocation: None,
         };
         let (resolved_preset, resolved_model, _) = resolve_dispatch_target(
             &std_profile,
@@ -6053,6 +7047,8 @@ mod tests {
             })),
             files: BTreeMap::new(),
             checkpoint: None,
+            node_id: None,
+            context_allocation: None,
         };
         let (escalated_preset, _, _) = resolve_dispatch_target(
             &std_profile,
@@ -6119,6 +7115,8 @@ mod tests {
                     sandbox: None,
                     env_passthrough: Vec::new(),
                     workspace_setup: None,
+                    context_limit: None,
+                    output_limit: None,
                 },
                 purpose: "impl".into(),
             }],
@@ -6149,6 +7147,8 @@ mod tests {
             })),
             files: BTreeMap::new(),
             checkpoint: Some(cp.clone()),
+            node_id: None,
+            context_allocation: None,
         };
         let wf = Workflow {
             id: uuid::Uuid::new_v4().to_string(),
@@ -6160,6 +7160,7 @@ mod tests {
                 acceptance: "Tests pass".into(),
                 context: json!({}),
                 operator_plan: None,
+                human_review_checklist: Vec::new(),
             },
             approval: None,
             review: None,
@@ -6432,6 +7433,8 @@ name = \"x\"
                         result: Some(json!({"verification_outcome":"failed"})),
                         files: BTreeMap::new(),
                         checkpoint: Some(cp1.clone()),
+                        node_id: None,
+                        context_allocation: None,
                     },
                     Step {
                         worker: preset_name.into(),
@@ -6440,6 +7443,8 @@ name = \"x\"
                         result: Some(json!({"verification_outcome":"failed"})),
                         files: BTreeMap::new(),
                         checkpoint: Some(cp2.clone()),
+                        node_id: None,
+                        context_allocation: None,
                     },
                 ];
                 Ok(())
@@ -6577,6 +7582,8 @@ name = \"x\"
                 sandbox: None,
                 env_passthrough: Vec::new(),
                 workspace_setup: None,
+                context_limit: None,
+                output_limit: None,
             },
             purpose: "codex worker".into(),
         };
@@ -6605,6 +7612,8 @@ name = \"x\"
                 sandbox: None,
                 env_passthrough: Vec::new(),
                 workspace_setup: None,
+                context_limit: None,
+                output_limit: None,
             },
             purpose: "agy worker".into(),
         };
@@ -6733,6 +7742,8 @@ name = \"x\"
                 })),
                 files: BTreeMap::new(),
                 checkpoint: None,
+                node_id: None,
+                context_allocation: None,
             },
             archived_at: 500,
             archived_by: "Mike".into(),
@@ -6748,6 +7759,7 @@ name = \"x\"
                 acceptance: "Tests pass".into(),
                 context: json!({}),
                 operator_plan: None,
+                human_review_checklist: Vec::new(),
             },
             approval: None,
             review: None,
@@ -6879,6 +7891,8 @@ name = \"x\"
                 sandbox: None,
                 env_passthrough: Vec::new(),
                 workspace_setup: None,
+                context_limit: None,
+                output_limit: None,
             },
             purpose: format!("{name} scope"),
         };
@@ -6913,6 +7927,7 @@ name = \"x\"
                 acceptance: "Contract tests pass".into(),
                 context: json!({}),
                 operator_plan: None,
+                human_review_checklist: Vec::new(),
             },
             approval: None,
             review: None,
@@ -6960,6 +7975,8 @@ name = \"x\"
             })),
             files: BTreeMap::new(),
             checkpoint: None,
+            node_id: None,
+            context_allocation: None,
         });
 
         // Router must route to parser-worker with the prerequisite objective (not repair consumer-worker or escalate).
@@ -7003,6 +8020,8 @@ name = \"x\"
             })),
             files: BTreeMap::new(),
             checkpoint: None,
+            node_id: None,
+            context_allocation: None,
         });
 
         match plan_next_decision(&wf) {
@@ -7044,6 +8063,8 @@ name = \"x\"
             })),
             files: BTreeMap::new(),
             checkpoint: None,
+            node_id: None,
+            context_allocation: None,
         });
 
         match plan_next_decision(&wf) {
@@ -7074,6 +8095,8 @@ name = \"x\"
             })),
             files: BTreeMap::new(),
             checkpoint: None,
+            node_id: None,
+            context_allocation: None,
         }
     }
 
@@ -7096,6 +8119,8 @@ name = \"x\"
             })),
             files: BTreeMap::new(),
             checkpoint: None,
+            node_id: None,
+            context_allocation: None,
         }
     }
 
@@ -7234,6 +8259,7 @@ name = \"x\"
             objective: "again".into(),
             acceptance: "ok".into(),
             rationale: "inference planner chose this".into(),
+            node_id: None,
         };
         let reason = epoch_guard_violation(&wf.assignment.profile, &wf.steps, 0, &dispatch)
             .expect("a repeat deferral must stop every planner");
@@ -7331,6 +8357,8 @@ name = \"x\"
                     sandbox: None,
                     env_passthrough: Vec::new(),
                     workspace_setup: None,
+                    context_limit: None,
+                    output_limit: None,
                 },
                 purpose: format!("{name} specialist"),
             };
@@ -7406,6 +8434,7 @@ name = \"x\"
                 acceptance: "Frozen contract passes".into(),
                 context: json!({}),
                 operator_plan: None,
+                human_review_checklist: Vec::new(),
             },
             approval: None,
             review: None,
@@ -7466,6 +8495,8 @@ name = \"x\"
             })),
             files: BTreeMap::new(),
             checkpoint: None,
+            node_id: None,
+            context_allocation: None,
         });
         assert!(frozen_testgen_contract(&profile, &wf.steps).is_none());
 
@@ -7507,6 +8538,8 @@ name = \"x\"
             })),
             files: BTreeMap::new(),
             checkpoint: None,
+            node_id: None,
+            context_allocation: None,
         });
         assert!(
             frozen_testgen_contract(&profile, &wf.steps).is_none(),
@@ -7537,6 +8570,8 @@ name = \"x\"
             })),
             files: BTreeMap::new(),
             checkpoint: None,
+            node_id: None,
+            context_allocation: None,
         });
         let (_, frozen_files) = frozen_testgen_contract(&profile, &wf.steps).unwrap();
         assert_eq!(frozen_files, vec!["tests/test_contract.py"]);
@@ -7584,6 +8619,8 @@ name = \"x\"
             })),
             files: BTreeMap::new(),
             checkpoint: None,
+            node_id: None,
+            context_allocation: None,
         });
 
         assert!(epoch_guard_violation(&profile, &wf.steps, 0, &finish).is_none());
@@ -7718,6 +8755,8 @@ name = \"x\"
                 sandbox: None,
                 env_passthrough: Vec::new(),
                 workspace_setup: None,
+                context_limit: None,
+                output_limit: None,
             },
             purpose: format!("{name} specialist"),
         };

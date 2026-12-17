@@ -132,6 +132,12 @@ impl MockOllama {
                         json!({"models": [{"name": "adv-fixture", "digest": "a".repeat(64)}]})
                             .to_string()
                     }
+                    "/api/tokenize" => {
+                        let _ = req.respond(
+                            tiny_http::Response::from_string("not found").with_status_code(404),
+                        );
+                        continue;
+                    }
                     "/api/chat" => {
                         let mut input = String::new();
                         req.as_reader().read_to_string(&mut input).unwrap();
