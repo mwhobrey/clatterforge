@@ -31,6 +31,8 @@ fn main() {
     );
     let inner = r#"{"schema_version":1,"summary":"split","nodes":[{"id":"fix-a","title":"Fix a","objective":"Update a.txt","acceptance":"verifier exits 0","allowed_files":["a.txt"]}]}"#;
     let escaped = inner.replace('\\', "\\\\").replace('"', "\\\"");
+    println!("{{\"type\":\"thread.started\",\"thread_id\":\"decomposer-1\"}}");
+    println!("{{\"type\":\"turn.started\"}}");
     println!(
         "{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{escaped}\"}}}}"
     );

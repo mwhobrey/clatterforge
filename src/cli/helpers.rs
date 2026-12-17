@@ -979,8 +979,8 @@ pub fn run_workflow_plan_decompose(
         println!("\n{}", plan.text.trim());
     }
     println!(
-        "\nNext: {} approve {} --revision {} --digest {}",
-        ctx.invoked_name, wf.id, wf.revision, digest
+        "\nNext: {} approve {} --revision {} --digest {} --by {:?}",
+        ctx.invoked_name, wf.id, wf.revision, digest, by
     );
     Ok(())
 }

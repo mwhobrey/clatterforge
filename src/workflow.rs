@@ -4455,6 +4455,9 @@ impl Workflows {
                 "a plan can only be imported while the workflow awaits approval"
             );
             w.assignment.operator_plan = Some(plan);
+            w.assignment
+                .human_review_checklist
+                .retain(|item| item.source.as_deref() == Some("operator"));
             if !graph_checklist.is_empty() {
                 crate::task_graph::merge_human_checklist(
                     &mut w.assignment.human_review_checklist,
@@ -4508,6 +4511,9 @@ impl Workflows {
                         "decomposition requires an awaiting_approval workflow"
                     );
                     w.assignment.operator_plan = Some(plan);
+                    w.assignment
+                        .human_review_checklist
+                        .retain(|item| item.source.as_deref() == Some("operator"));
                     if !checklist.is_empty() {
                         crate::task_graph::merge_human_checklist(
                             &mut w.assignment.human_review_checklist,
@@ -6350,10 +6356,16 @@ impl Workflows {
             w.status,
             AgentStatus::AwaitingReview | AgentStatus::Accepted
         );
-        let completed_nodes: BTreeSet<String> = w
-            .steps
+        let mut latest_by_node: std::collections::BTreeMap<&str, &Step> =
+            std::collections::BTreeMap::new();
+        for s in &w.steps {
+            if let Some(nid) = s.node_id.as_deref() {
+                latest_by_node.insert(nid, s);
+            }
+        }
+        let completed_nodes: BTreeSet<String> = latest_by_node
             .iter()
-            .filter(|s| {
+            .filter(|(_, s)| {
                 is_node_step_complete(&w.assignment.profile, s)
                     && (wf_verified
                         || s.result
@@ -6361,13 +6373,12 @@ impl Workflows {
                             .is_some_and(|r| r["verification_outcome"] == "succeeded")
                         || w.steps.last().is_some_and(|l| l.task_id != s.task_id))
             })
-            .filter_map(|s| s.node_id.clone())
+            .map(|(nid, _)| (*nid).to_string())
             .collect();
-        let failed_nodes: BTreeSet<String> = w
-            .steps
+        let failed_nodes: BTreeSet<String> = latest_by_node
             .iter()
-            .filter(|s| is_step_failed(s))
-            .filter_map(|s| s.node_id.clone())
+            .filter(|(_, s)| is_step_failed(s))
+            .map(|(nid, _)| (*nid).to_string())
             .collect();
         let task_graph_view = w
             .assignment

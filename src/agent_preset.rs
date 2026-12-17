@@ -492,10 +492,15 @@ impl AgentPresets {
         }
         preset.context_limit = context_limit;
         preset.output_limit = output_limit;
-        self.connection.execute(
+        let rows = self.connection.execute(
             "UPDATE agent_presets SET record=?2 WHERE name=?1",
             params![preset.name, serde_json::to_string(&preset)?],
         )?;
+        ensure!(
+            rows == 1,
+            "agent preset '{}' disappeared before window update could persist",
+            preset.name
+        );
         Ok(preset)
     }
 

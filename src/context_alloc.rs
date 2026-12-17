@@ -19,7 +19,7 @@ const PROMPT_WRAPPER_RESERVE_TOKENS: u64 = 1024;
 const MIN_EXCERPT_BUDGET_TOKENS: u64 = 256;
 const EXCERPT_MIN_BYTES: usize = 512;
 const CONSERVATIVE_BYTES_PER_TOKEN: f64 = 3.4;
-const MAX_LOCAL_FILE_READ_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_LOCAL_FILE_READ_BYTES: usize = 8 * 1024 * 1024;
 const TOKENIZE_TIMEOUT_MS: u64 = 1500;
 const MAX_TOKENIZE_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -126,9 +126,13 @@ pub fn resolve_model_window(
     inference_config: Option<&InferenceConfig>,
 ) -> ModelWindow {
     if preset.context_limit.is_some() || preset.output_limit.is_some() {
+        let target_match =
+            inference_config.and_then(|cfg| cfg.targets.iter().find(|t| t.model == model));
         let inferred = infer_family_window(preset.backend.target(), model);
-        let context_limit = preset.context_limit.unwrap_or(inferred.0);
-        let mut output_limit = preset.output_limit.unwrap_or(inferred.1);
+        let fallback_ctx = target_match.map(|t| t.context_limit).unwrap_or(inferred.0);
+        let fallback_out = target_match.map(|t| t.output_limit).unwrap_or(inferred.1);
+        let context_limit = preset.context_limit.unwrap_or(fallback_ctx);
+        let mut output_limit = preset.output_limit.unwrap_or(fallback_out);
         if output_limit >= context_limit {
             output_limit = (context_limit / 4).max(128);
         }
@@ -410,6 +414,7 @@ pub fn excerpt_text_to_tokens(text: &str, max_tokens: u64) -> (String, usize, us
 /// Computes a deterministic per-model context allocation across editable files (required in full)
 /// and prioritized read-only context files (excerpted when they exceed remaining headroom).
 pub fn allocate_context(input: ContextAllocationInput<'_>) -> Result<ContextAllocation> {
+    let workspace_canon = crate::repository::canonical(input.workspace)?;
     let window = resolve_model_window(input.preset, input.model, input.inference_config);
     let endpoint = match &input.preset.backend {
         AgentBackend::Local(policy) => Some(policy.endpoint.as_str()),
@@ -423,9 +428,29 @@ pub fn allocate_context(input: ContextAllocationInput<'_>) -> Result<ContextAllo
         input.allow_http_tokenize,
     );
     let total_prompt_overhead = prompt_tokens.saturating_add(PROMPT_WRAPPER_RESERVE_TOKENS);
-    let available_input_tokens = (window.context_limit as u64)
-        .saturating_sub(window.output_limit as u64)
-        .saturating_sub(total_prompt_overhead);
+    let Some(available_input_tokens) = (window.context_limit as u64)
+        .checked_sub(window.output_limit as u64)
+        .and_then(|v| v.checked_sub(total_prompt_overhead))
+        .filter(|v| *v > 0)
+    else {
+        return Ok(ContextAllocation {
+            model: input.model.to_string(),
+            context_limit: window.context_limit,
+            output_limit: window.output_limit,
+            window_source: window.source,
+            available_input_tokens: 0,
+            used_input_tokens: 0,
+            token_method: method,
+            token_provenance: provenance,
+            editable: Vec::new(),
+            read_only: Vec::new(),
+            fits: false,
+            overflow_reason: Some(format!(
+                "model '{}' window ({}/{} limit) cannot fit output reserve plus {} prompt/wrapper tokens",
+                input.model, window.context_limit, window.output_limit, total_prompt_overhead
+            )),
+        });
+    };
 
     let mut editable_alloc = Vec::new();
     let mut editable_set = BTreeSet::new();
@@ -436,7 +461,7 @@ pub fn allocate_context(input: ContextAllocationInput<'_>) -> Result<ContextAllo
         if !editable_set.insert(rel.clone()) {
             continue;
         }
-        let full = safe_file(input.workspace, rel)?;
+        let full = safe_file(&workspace_canon, rel)?;
         if !full.is_file() {
             editable_alloc.push(AllocatedFile {
                 path: rel.clone(),
@@ -456,8 +481,20 @@ pub fn allocate_context(input: ContextAllocationInput<'_>) -> Result<ContextAllo
         fs::File::open(&full)?
             .take(MAX_LOCAL_FILE_READ_BYTES as u64 + 1)
             .read_to_end(&mut buf)?;
-        let text = String::from_utf8(buf)
-            .map_err(|_| anyhow::anyhow!("editable file {rel} is not valid UTF-8 text"))?;
+        let Ok(text) = String::from_utf8(buf) else {
+            if !matches!(input.preset.backend, AgentBackend::Local(_)) {
+                editable_alloc.push(AllocatedFile {
+                    path: rel.clone(),
+                    mode: FileAllocationMode::Omitted {
+                        reason: "binary / non-UTF-8 file".into(),
+                    },
+                    bytes: meta.len() as usize,
+                    estimated_tokens: 0,
+                });
+                continue;
+            }
+            anyhow::bail!("editable file {rel} is not valid UTF-8 text");
+        };
         let bytes = text.len();
         let (toks, tok_method, tok_prov) =
             estimate_tokens(&text, endpoint, input.model, input.allow_http_tokenize);
@@ -526,7 +563,7 @@ pub fn allocate_context(input: ContextAllocationInput<'_>) -> Result<ContextAllo
 
     let mut read_only_alloc = Vec::new();
     for rel in ordered_ro {
-        let Ok(full) = safe_file(input.workspace, &rel) else {
+        let Ok(full) = safe_file(&workspace_canon, &rel) else {
             continue;
         };
         if !full.is_file() {
@@ -607,22 +644,42 @@ pub fn allocate_context(input: ContextAllocationInput<'_>) -> Result<ContextAllo
                 estimated_tokens: toks,
             });
         } else if remaining_tokens >= MIN_EXCERPT_BUDGET_TOKENS {
-            let (excerpt, kept_lines, total_lines) =
-                excerpt_text_to_tokens(&text, remaining_tokens);
-            let kept_bytes = excerpt.len();
-            let ex_tokens = heuristic_code_tokens(&excerpt).min(remaining_tokens);
-            used_tokens = used_tokens.saturating_add(ex_tokens);
-            read_only_alloc.push(AllocatedFile {
-                path: rel,
-                mode: FileAllocationMode::Excerpted {
-                    kept_lines,
-                    total_lines,
-                    kept_bytes,
-                    total_bytes: text.len(),
-                },
-                bytes: kept_bytes,
-                estimated_tokens: ex_tokens,
-            });
+            let mut target_toks = remaining_tokens;
+            let (mut excerpt, mut kept_lines, mut total_lines) =
+                excerpt_text_to_tokens(&text, target_toks);
+            let mut ex_tokens = heuristic_code_tokens(&excerpt);
+            while ex_tokens > remaining_tokens && target_toks > 64 {
+                target_toks = (target_toks * 3) / 4;
+                let (next_ex, next_kl, next_tl) = excerpt_text_to_tokens(&text, target_toks);
+                excerpt = next_ex;
+                kept_lines = next_kl;
+                total_lines = next_tl;
+                ex_tokens = heuristic_code_tokens(&excerpt);
+            }
+            if ex_tokens <= remaining_tokens {
+                let kept_bytes = excerpt.len();
+                used_tokens = used_tokens.saturating_add(ex_tokens);
+                read_only_alloc.push(AllocatedFile {
+                    path: rel,
+                    mode: FileAllocationMode::Excerpted {
+                        kept_lines,
+                        total_lines,
+                        kept_bytes,
+                        total_bytes: text.len(),
+                    },
+                    bytes: kept_bytes,
+                    estimated_tokens: ex_tokens,
+                });
+            } else {
+                read_only_alloc.push(AllocatedFile {
+                    path: rel,
+                    mode: FileAllocationMode::Omitted {
+                        reason: "context budget exhausted".into(),
+                    },
+                    bytes: 0,
+                    estimated_tokens: 0,
+                });
+            }
         } else {
             read_only_alloc.push(AllocatedFile {
                 path: rel,
@@ -883,5 +940,90 @@ mod tests {
         assert_eq!(fb_prov, "heuristic:code-chars-v1");
 
         drop(handle);
+    }
+
+    #[test]
+    fn non_local_binary_editable_file_and_tiny_window_are_handled_safely() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("assets")).unwrap();
+        fs::write(dir.path().join("assets/logo.bin"), [0xff, 0x00, 0xfe, 0x10]).unwrap();
+        fs::write(dir.path().join("src.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let mut non_local = AgentPreset {
+            name: "cli".into(),
+            repository: dir.path().to_path_buf(),
+            backend: AgentBackend::Codex(crate::codex::CodexPolicy {
+                executable: crate::codex::Executable::new(&exe).unwrap(),
+                home: dir.path().to_path_buf(),
+                model: "gpt-5".into(),
+                version: "codex-v1".into(),
+                verifier: crate::codex::PinnedCommand {
+                    executable: crate::codex::Executable::new(&exe).unwrap(),
+                    args: vec![],
+                },
+            }),
+            allowed_files: vec!["src.rs".into(), "assets/logo.bin".into()],
+            verification_files: vec![],
+            tier: None,
+            allowed_models: vec![],
+            context_limit: Some(16_384),
+            output_limit: Some(2_048),
+            verify_executable: exe,
+            verify_args: vec![],
+            generation_timeout_ms: 10_000,
+            generation_idle_timeout_ms: None,
+            verification_timeout_ms: 5_000,
+            soft_timeouts: false,
+            sandbox: None,
+            env_passthrough: vec![],
+            workspace_setup: None,
+            agentlet: None,
+            created_by: "t".into(),
+            created_at: 1,
+        };
+        let ok_alloc = allocate_context(ContextAllocationInput {
+            workspace: dir.path(),
+            preset: &non_local,
+            model: "gpt-5",
+            inference_config: None,
+            objective: "Update source",
+            acceptance: "tests pass",
+            editable_files: &non_local.allowed_files,
+            explicit_context_files: &[],
+            verification_files: &[],
+            candidate_scope: &[],
+            ranked_paths: &[],
+            allow_http_tokenize: false,
+        })
+        .unwrap();
+        assert!(ok_alloc.fits);
+        let bin_entry = ok_alloc
+            .editable
+            .iter()
+            .find(|e| e.path == "assets/logo.bin")
+            .unwrap();
+        assert!(matches!(bin_entry.mode, FileAllocationMode::Omitted { .. }));
+
+        // Window too small for output reserve + prompt/wrapper tokens returns fits=false cleanly.
+        non_local.context_limit = Some(1_024);
+        non_local.output_limit = Some(512);
+        let tiny_alloc = allocate_context(ContextAllocationInput {
+            workspace: dir.path(),
+            preset: &non_local,
+            model: "gpt-5",
+            inference_config: None,
+            objective: "Update source",
+            acceptance: "tests pass",
+            editable_files: &["src.rs".into()],
+            explicit_context_files: &[],
+            verification_files: &[],
+            candidate_scope: &[],
+            ranked_paths: &[],
+            allow_http_tokenize: false,
+        })
+        .unwrap();
+        assert!(!tiny_alloc.fits);
+        assert_eq!(tiny_alloc.available_input_tokens, 0);
     }
 }

@@ -328,6 +328,7 @@ impl ForgeClient {
                     generation_idle_timeout_ms: Option<u64>,
                     verification_timeout_ms: Option<u64>,
                     require_clean_checkout: Option<bool>,
+                    #[serde(skip_serializing_if = "<[_]>::is_empty")]
                     human_review_checklist: &'a [crate::task_graph::HumanChecklistItem],
                 }
                 self.http_post(

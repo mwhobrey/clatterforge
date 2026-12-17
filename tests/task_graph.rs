@@ -765,6 +765,33 @@ fn dag_workflow_executes_topologically_with_narrowed_scopes_and_checklist_isolat
             .is_err()
     );
 
+    // Replacing a graph plan removes the prior graph's checklist items while preserving operator items.
+    let stale_json = json!({
+        "schema_version": 1,
+        "summary": "Initial split with graph checklist",
+        "nodes": [{
+            "id": "node-a",
+            "title": "Implement a",
+            "objective": "STAGE_SCOPED_WORK Fix a.txt",
+            "acceptance": "a.txt updated cleanly",
+            "allowed_files": ["a.txt"]
+        }],
+        "human_review_checklist": [
+            {"label": "STALE_GRAPH_ONLY_CHECK", "category": "visual", "source": "decomposer"}
+        ]
+    })
+    .to_string();
+    let with_stale = wf_store
+        .import_plan(&dag_wf.id, dag_wf.revision, &stale_json, "Mike", "cli")
+        .unwrap();
+    assert!(
+        with_stale
+            .assignment
+            .human_review_checklist
+            .iter()
+            .any(|c| c.label == "STALE_GRAPH_ONLY_CHECK")
+    );
+
     // Valid JSON TaskGraph declared b-then-a with depends_on=["node-a"].
     let valid_json = json!({
         "schema_version": 1,
@@ -791,8 +818,28 @@ fn dag_workflow_executes_topologically_with_narrowed_scopes_and_checklist_isolat
     })
     .to_string();
     let imported = wf_store
-        .import_plan(&dag_wf.id, dag_wf.revision, &valid_json, "Mike", "cli")
+        .import_plan(
+            &with_stale.id,
+            with_stale.revision,
+            &valid_json,
+            "Mike",
+            "cli",
+        )
         .unwrap();
+    assert!(
+        imported
+            .assignment
+            .human_review_checklist
+            .iter()
+            .any(|c| c.label == "MANUAL_HUMAN_ONLY_CHECK")
+    );
+    assert!(
+        !imported
+            .assignment
+            .human_review_checklist
+            .iter()
+            .any(|c| c.label == "STALE_GRAPH_ONLY_CHECK")
+    );
     let approved = wf_store
         .approve(
             &imported.id,

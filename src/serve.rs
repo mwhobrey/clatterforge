@@ -1048,6 +1048,9 @@ async fn post_workflow(
     if let Err(err) = authenticate(&headers, &state, true).await {
         return err.into_response();
     }
+    if let Err(err) = crate::task_graph::validate_human_checklist(&body.human_review_checklist) {
+        return (StatusCode::BAD_REQUEST, format!("{err:#}")).into_response();
+    }
     let root = state.root.clone();
     match tokio::task::spawn_blocking(move || -> anyhow::Result<crate::board::Detail> {
         let mut workflows = crate::workflow::Workflows::open(&root)?;

@@ -29,8 +29,10 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read as _,
     path::{Path, PathBuf},
 };
+use uuid::Uuid;
 
 pub const TASK_GRAPH_SCHEMA_VERSION: u32 = 1;
 pub const MAX_GRAPH_NODES: usize = 16;
@@ -193,12 +195,6 @@ impl TaskGraph {
                 node.objective.trim(),
                 node.acceptance.trim(),
             ));
-        }
-        if !self.human_review_checklist.is_empty() {
-            out.push_str("\n## Human Review Checklist\n");
-            for item in &self.human_review_checklist {
-                out.push_str(&format!("- {}\n", item.label.trim()));
-            }
         }
         out
     }
@@ -442,14 +438,25 @@ pub fn validate_task_graph(
         );
     }
 
-    if graph.nodes.len() > profile.max_steps {
+    let required_gates = profile
+        .workers
+        .iter()
+        .filter(|w| {
+            w.preset
+                .agentlet
+                .as_ref()
+                .is_some_and(|a| a.completion_gate)
+        })
+        .count();
+    if graph.nodes.len() + required_gates > profile.max_steps {
         push_issue(
             &mut issues,
             None,
             "exceeds_max_steps",
             format!(
-                "task graph has {} nodes, exceeding profile max_steps ({})",
+                "task graph has {} node(s) plus {} mandatory gate(s), exceeding profile max_steps ({})",
                 graph.nodes.len(),
+                required_gates,
                 profile.max_steps
             ),
         );
@@ -616,6 +623,7 @@ pub fn validate_task_graph(
             // workers/models if unspecified).
             let mut candidates: Vec<(&Worker, String, ContextAllocation)> = Vec::new();
             let mut eval_error: Option<String> = None;
+            let mut matched_tier_model = false;
 
             for worker in &matches {
                 let models = worker.preset.effective_allowed_models();
@@ -625,12 +633,16 @@ pub fn validate_task_graph(
                     models
                 };
                 for model in model_list {
-                    if let Some(req_tier) = node.target_tier
-                        && ModelTier::infer(worker.preset.backend.target(), &model) != req_tier
-                        && worker.preset.effective_tier() != req_tier
-                    {
-                        continue;
+                    if let Some(req_tier) = node.target_tier {
+                        let model_matches_tier =
+                            ModelTier::infer(worker.preset.backend.target(), &model) == req_tier
+                                || (worker.preset.effective_allowed_models().is_empty()
+                                    && worker.preset.tier == Some(req_tier));
+                        if !model_matches_tier {
+                            continue;
+                        }
                     }
+                    matched_tier_model = true;
                     match allocate_context(ContextAllocationInput {
                         workspace: repo_checkout,
                         preset: &worker.preset,
@@ -651,9 +663,9 @@ pub fn validate_task_graph(
                 }
             }
 
-            // If a specific `target_tier` yielded zero candidate models on matched workers,
-            // fall back to evaluating all models on matched workers to detect capability mismatch.
-            if candidates.is_empty() && node.target_tier.is_some() {
+            // If a specific `target_tier` yielded zero matching models across workers, record
+            // tier_unavailable cleanly without masking context allocation errors.
+            if node.target_tier.is_some() && !matched_tier_model {
                 for worker in &matches {
                     let model = worker.preset.backend.model().to_string();
                     if let Ok(alloc) = allocate_context(ContextAllocationInput {
@@ -673,17 +685,15 @@ pub fn validate_task_graph(
                         candidates.push((worker, model, alloc));
                     }
                 }
-                if node.target_tier.is_some() {
-                    push_issue(
-                        &mut issues,
-                        Some(&node.id),
-                        "tier_unavailable",
-                        format!(
-                            "no matched worker exposes tier '{:?}'",
-                            node.target_tier.unwrap()
-                        ),
-                    );
-                }
+                push_issue(
+                    &mut issues,
+                    Some(&node.id),
+                    "tier_unavailable",
+                    format!(
+                        "no matched worker exposes tier '{:?}'",
+                        node.target_tier.unwrap()
+                    ),
+                );
             }
 
             if let Some(fitting) = candidates.iter().find(|(_, _, alloc)| alloc.fits) {
@@ -806,8 +816,21 @@ fn ensure_read_only_worktree(worktree: &Path, expected_base: &str) -> Result<()>
 }
 
 fn bounded_context_excerpt(checkout: &Path, rel: &str, max_bytes: usize) -> Option<String> {
-    let path = crate::orchestration::safe_file(checkout, rel).ok()?;
-    let bytes = fs::read(path).ok()?;
+    let checkout_canon = crate::repository::canonical(checkout).ok()?;
+    let path = crate::orchestration::safe_file(&checkout_canon, rel).ok()?;
+    let meta = fs::metadata(&path).ok()?;
+    if meta.len() > crate::context_alloc::MAX_LOCAL_FILE_READ_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(crate::context_alloc::MAX_LOCAL_FILE_READ_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > crate::context_alloc::MAX_LOCAL_FILE_READ_BYTES {
+        return None;
+    }
     let text = std::str::from_utf8(&bytes).ok()?;
     let (excerpt, _, _) = crate::context_alloc::excerpt_text_to_bytes(text, max_bytes);
     Some(excerpt)
@@ -947,22 +970,11 @@ pub fn decompose_workflow(
     let decompose_dir = state_root
         .join("workflows")
         .join(&workflow.id)
-        .join("decompose");
+        .join("decompose")
+        .join(Uuid::new_v4().to_string());
     fs::create_dir_all(&decompose_dir)?;
 
     let worktree_dir = decompose_dir.join("worktree");
-    if worktree_dir.exists() {
-        let _ = git(
-            &profile.repository.checkout,
-            &[
-                "worktree",
-                "remove",
-                "--force",
-                &worktree_dir.to_string_lossy(),
-            ],
-        );
-        let _ = fs::remove_dir_all(&worktree_dir);
-    }
     git(
         &profile.repository.checkout,
         &[
@@ -1063,6 +1075,32 @@ pub fn decompose_workflow(
             &attempt_dir,
             "decompose",
         )?;
+
+        if let Err(stop_err) = stop.state()?.ensure_admission_allowed() {
+            let err_msg = format!("{stop_err:#}");
+            let record_artifact = artifact(
+                &attempt_dir.join("attempt.json"),
+                &serde_json::to_vec_pretty(&json!({
+                    "attempt": attempt,
+                    "error": err_msg,
+                    "receipt": receipt,
+                }))?,
+            )?;
+            attempts.push(DecomposeAttemptRecord {
+                attempt,
+                started_at,
+                ended_at,
+                model: resolved_model,
+                artifact: record_artifact,
+                receipt_outcome: receipt.outcome.clone(),
+                parse_error: Some(err_msg.clone()),
+                validation: None,
+            });
+            return Ok(DecomposeOutcome::Failed {
+                attempts,
+                error: err_msg,
+            });
+        }
 
         if let Err(ro_err) = ensure_read_only_worktree(&worktree_dir, &profile.repository.base) {
             let err_msg = format!("{ro_err:#}");
@@ -1379,5 +1417,77 @@ mod tests {
         assert_eq!(report.topological_order, vec!["step-a", "step-b"]);
         assert_eq!(report.sizing.len(), 2);
         assert!(report.sizing.iter().all(|s| s.fits));
+        assert!(!graph.render_markdown().contains("Human Review Checklist"));
+    }
+
+    #[test]
+    fn validator_reserves_step_budget_for_mandatory_completion_gates() {
+        let dir = TempDir::new().unwrap();
+        let state = dir.path().join("state");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        fs::write(repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(repo.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+
+        let mut profile = test_profile(&repo, &state);
+        profile.max_steps = 2;
+        // Add a mandatory completion-gate review worker: 2 nodes + 1 gate = 3 > max_steps (2).
+        let mut gate_preset = profile.workers[0].preset.clone();
+        gate_preset.name = "reviewer".into();
+        gate_preset.agentlet = Some(crate::agentlet::Definition {
+            schema_version: 1,
+            id: "reviewer".into(),
+            version: 1,
+            purpose: "Final review".into(),
+            instructions: "Inspect diff read-only".into(),
+            capability: Capability::Review,
+            completion_gate: true,
+            require_review_evidence: true,
+            error_grammars: Vec::new(),
+        });
+        profile.workers.push(Worker {
+            preset: gate_preset,
+            purpose: "Final review".into(),
+        });
+
+        let graph = TaskGraph {
+            schema_version: 1,
+            nodes: vec![
+                TaskNode {
+                    id: "step-a".into(),
+                    title: "A".into(),
+                    objective: "Fix a".into(),
+                    acceptance: "cargo test passes".into(),
+                    allowed_files: vec!["src/a.rs".into()],
+                    context_files: vec![],
+                    depends_on: vec![],
+                    worker: None,
+                    target_tier: None,
+                },
+                TaskNode {
+                    id: "step-b".into(),
+                    title: "B".into(),
+                    objective: "Fix b".into(),
+                    acceptance: "cargo test passes".into(),
+                    allowed_files: vec!["src/b.rs".into()],
+                    context_files: vec![],
+                    depends_on: vec!["step-a".into()],
+                    worker: None,
+                    target_tier: None,
+                },
+            ],
+            human_review_checklist: vec![],
+            summary: None,
+        };
+
+        let report = validate_task_graph(&graph, &profile, &repo, &[]);
+        assert!(!report.valid);
+        assert!(
+            report.issues.iter().any(|i| i.code == "exceeds_max_steps"),
+            "{:?}",
+            report.issues
+        );
     }
 }
