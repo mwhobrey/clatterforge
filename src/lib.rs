@@ -11,6 +11,7 @@ pub mod cli_config;
 pub mod codex;
 pub mod context;
 pub mod coordination;
+pub mod council;
 pub mod delivery;
 pub mod enrollment;
 pub mod execution;

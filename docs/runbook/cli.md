@@ -77,7 +77,7 @@ Commands choose between HTTP and local state using this precedence:
 4. `default_remote` in `cli.toml`: strict HTTP mode targeting that `[remotes.<name>]` profile unless overridden by `--local`, `--url`, or `--remote`.
 5. Default (auto): connect to a running local forge (`clatterforge serve` or the desktop app) when `<state>/serve-token` exists and `http://127.0.0.1:<local_port>/health` reports the matching `state_id`; otherwise fall back cleanly to direct local `state.sqlite` access.
 
-Infrastructure subcommands without HTTP routes (`host`, `inference`, `policy`, `grant`, `session`, `agentlet`, `spark`, `deliver`, `race`, `store`, etc.) refuse `--url`, `--remote`, and an active `default_remote` explicitly. To run them when `default_remote` is configured, pass `--local` (without `--url` or `--remote`). (`lease`, `stop`, `resume`, `status`, `show`, `diff`, `logs <TASK>`, `approve`, `run`, `review`, `retry`, `cancel`, `reconcile`, and `apply` work over HTTP too.)
+Infrastructure subcommands without HTTP routes (`host`, `inference`, `policy`, `grant`, `session`, `agentlet`, `spark`, `deliver`, `race`, `council`, `store`, etc.) refuse `--url`, `--remote`, and an active `default_remote` explicitly. To run them when `default_remote` is configured, pass `--local` (without `--url` or `--remote`). (`lease`, `stop`, `resume`, `status`, `show`, `diff`, `logs <TASK>`, `approve`, `run`, `review`, `retry`, `cancel`, `reconcile`, and `apply` work over HTTP too.)
 
 ## Daily-driver workflow
 
@@ -116,6 +116,14 @@ clforge stop --reason "halting"
 clforge stop status
 clforge resume --reason "clear"
 clforge reconcile <TASK>
+
+# 10. Read-only multi-model Council (Planning or Review)
+clforge council create --workflow <WORKFLOW> --seat project-codex=auditor --seat project-local=falsifier --rounds 2 --by "Your name"
+clforge council show <COUNCIL>
+clforge council approve <COUNCIL> --digest <APPROVAL_DIGEST> --by "Your name"
+clforge council run <COUNCIL> --by "Your name"
+clforge council promote <COUNCIL> --by "Your name"   # imports dossier + falsification_cases into operator_plan
+clforge council reconcile <COUNCIL> --by "Your name" # marks an interrupted running council as unknown once lease is cleared
 ```
 
 ### Guardrails

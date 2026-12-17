@@ -128,6 +128,7 @@ impl AgentPreset {
                 passthrough: self.env_passthrough.clone(),
             }),
             workspace_setup: self.workspace_setup.clone(),
+            testgen_falsification_cases: Vec::new(),
         }
     }
 

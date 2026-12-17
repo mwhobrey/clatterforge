@@ -17,8 +17,8 @@ use crate::{
             StopArgs,
         },
         groups::{
-            AgentletArgs, GrantArgs, HostArgs, InferenceArgs, LeaseArgs, PolicyArgs, PresetArgs,
-            ProfileArgs, RaceArgs, SessionArgs, SparkArgs, StoreArgs, TaskArgs,
+            AgentletArgs, CouncilArgs, GrantArgs, HostArgs, InferenceArgs, LeaseArgs, PolicyArgs,
+            PresetArgs, ProfileArgs, RaceArgs, SessionArgs, SparkArgs, StoreArgs, TaskArgs,
         },
         helpers::CliContext,
         legacy::LegacyCommands,
@@ -159,6 +159,8 @@ pub enum Commands {
     Agentlet(AgentletArgs),
     /// Run and pick best-of-N parallel races.
     Race(RaceArgs),
+    /// Run read-only multi-model adversarial councils.
+    Council(CouncilArgs),
     /// Inspect and acknowledge repository leases.
     Lease(LeaseArgs),
     /// Manage standing autonomy policies and Hold My Beer dispatch.
@@ -449,6 +451,10 @@ fn run() -> Result<()> {
             ctx.ensure_local("race")?;
             groups::handle_race(&ctx, args)
         }
+        Commands::Council(args) => {
+            ctx.ensure_local("council")?;
+            groups::handle_council(&ctx, args)
+        }
         Commands::Lease(args) => groups::handle_lease(&ctx, args),
         Commands::Policy(args) => {
             ctx.ensure_local("policy")?;
@@ -610,6 +616,64 @@ mod tests {
                 .unwrap();
             let parsed_forge = Cli::from_arg_matches(&forge_remote).unwrap();
             assert_eq!(parsed_forge.remote.as_deref(), Some("lab"));
+
+            for council_args in [
+                vec![
+                    "clforge",
+                    "council",
+                    "create",
+                    "--workflow",
+                    "wf-1",
+                    "--seat",
+                    "s1=auditor",
+                    "--seat",
+                    "s2=falsifier",
+                    "--rounds",
+                    "2",
+                ],
+                vec![
+                    "clforge", "council", "create", "--task", "t-1", "--seat", "s1", "--seat", "s2",
+                ],
+                vec!["clforge", "council", "show", "c-1"],
+                vec!["clforge", "council", "approve", "c-1", "--digest", "abc"],
+                vec!["clforge", "council", "run", "c-1"],
+                vec!["clforge", "council", "promote", "c-1"],
+                vec!["clforge", "council", "reconcile", "c-1"],
+                vec!["clforge", "council", "close", "c-1"],
+                vec!["clforge", "council", "retry-seat", "c-1", "--seat", "s1"],
+                vec!["clforge", "council", "continue", "c-1", "--quorum"],
+            ] {
+                assert!(
+                    cmd.clone().try_get_matches_from(&council_args).is_ok(),
+                    "failed parsing {council_args:?}"
+                );
+            }
+            assert!(
+                cmd.clone()
+                    .try_get_matches_from([
+                        "clforge", "council", "create", "--seat", "s1", "--seat", "s2"
+                    ])
+                    .is_err(),
+                "council create without --workflow or --task must fail"
+            );
+            assert!(
+                cmd.clone()
+                    .try_get_matches_from([
+                        "clforge",
+                        "council",
+                        "create",
+                        "--workflow",
+                        "w",
+                        "--task",
+                        "t",
+                        "--seat",
+                        "s1",
+                        "--seat",
+                        "s2"
+                    ])
+                    .is_err(),
+                "council create with both --workflow and --task must fail"
+            );
         });
     }
 }

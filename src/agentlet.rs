@@ -226,6 +226,16 @@ impl Definition {
                     prompt.push_str(&format!("\n  {}. {}", idx + 1, grammar));
                 }
             }
+            if let Some(cases) = input.falsification_cases
+                && !cases.is_empty()
+            {
+                prompt.push_str(
+                    "\nREQUIRED COUNCIL FALSIFICATION CASES (cover each failure class in your tests alongside error_grammars):",
+                );
+                for (idx, case) in cases.iter().enumerate() {
+                    prompt.push_str(&format!("\n  {}. {}", idx + 1, case));
+                }
+            }
         }
         if self.require_review_evidence {
             prompt.push_str("\nREQUIRED REVIEW COVERAGE: review_context is immutable host evidence for this exact candidate. Inspect its full diff (inline_diff when complete, otherwise the artifact file) and every changed file. Git access inside the CLI is optional: use this host diff if Git fails. In your final JSON include review_evidence with coverage (complete, limited, or unavailable), candidate_tree, diff_digest (copy review_context.diff.hash), reviewed_files (every changed_files path you inspected), and limitations (an array of specific strings). Return completed ONLY with complete coverage and no limitations. If you cannot inspect all of the diff/files, return blocked or needs_work and describe the limitation; a passing test run is not a complete review. Example field: \"review_evidence\":{\"coverage\":\"complete\",\"candidate_tree\":\"copy from review_context\",\"diff_digest\":\"copy from review_context.diff.hash\",\"reviewed_files\":[],\"limitations\":[]}.");
@@ -245,6 +255,8 @@ pub struct Input<'a> {
     pub prior_context: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_context: Option<&'a ReviewContext>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub falsification_cases: Option<&'a [String]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -403,7 +415,7 @@ impl Report {
 /// `grok --output-format json` prints one pretty-printed document. A headless run that was
 /// refused a permission still exits 0 and says so only in `stopReason` ("cancelled"), so the
 /// stop reason is the success signal, never the exit code.
-fn grok_report(bytes: &[u8], stderr_path: &Path) -> Result<Report> {
+fn grok_report_payload(bytes: &[u8], stderr_path: &Path) -> Result<String> {
     let doc = grok_end_turn(bytes, stderr_path)?;
     let answer = doc["text"]
         .as_str()
@@ -417,7 +429,7 @@ fn grok_report(bytes: &[u8], stderr_path: &Path) -> Result<Report> {
         answer.trim_end().ends_with(value),
         "agentlet report is not the final CLI content"
     );
-    Report::parse(value)
+    Ok(value.to_string())
 }
 
 /// A Grok run is complete only when its one JSON document says `end_turn`; an exit code of 0
@@ -461,7 +473,10 @@ fn grok_end_turn(bytes: &[u8], stderr_path: &Path) -> Result<Value> {
     Ok(doc)
 }
 
-pub fn report_from_receipt(backend: &AgentBackend, receipt: &ProcessReceipt) -> Result<Report> {
+pub(crate) fn extract_json_payload_from_receipt(
+    backend: &AgentBackend,
+    receipt: &ProcessReceipt,
+) -> Result<String> {
     ensure!(
         receipt.outcome == "succeeded" && receipt.exit_code == Some(0) && receipt.tree_terminated,
         "agentlet process did not complete successfully"
@@ -488,7 +503,7 @@ pub fn report_from_receipt(backend: &AgentBackend, receipt: &ProcessReceipt) -> 
         );
     }
     if matches!(backend, AgentBackend::Grok(_)) {
-        return grok_report(&bytes, &receipt.stderr.artifact.path);
+        return grok_report_payload(&bytes, &receipt.stderr.artifact.path);
     }
     let mut answer = None;
     let mut terminal = false;
@@ -615,7 +630,12 @@ pub fn report_from_receipt(backend: &AgentBackend, receipt: &ProcessReceipt) -> 
     } else {
         answer
     };
-    Report::parse(report)
+    Ok(report.to_string())
+}
+
+pub fn report_from_receipt(backend: &AgentBackend, receipt: &ProcessReceipt) -> Result<Report> {
+    let payload = extract_json_payload_from_receipt(backend, receipt)?;
+    Report::parse(&payload)
 }
 
 #[derive(Debug, Serialize, Deserialize)]

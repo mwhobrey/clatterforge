@@ -428,6 +428,22 @@ pub struct OperatorPlan {
     pub imported_at: u64,
     /// Where the operator says the plan came from, e.g. `desktop_chat`. Descriptive only.
     pub source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub falsification_cases: Vec<String>,
+}
+
+pub const MAX_FALSIFICATION_CASES: usize = 16;
+pub const MAX_FALSIFICATION_CASE_BYTES: usize = 512;
+
+pub fn validate_falsification_cases(cases: &[String]) -> Result<()> {
+    ensure!(
+        cases.len() <= MAX_FALSIFICATION_CASES
+            && cases.iter().all(|c| {
+                !c.trim().is_empty() && c.len() <= MAX_FALSIFICATION_CASE_BYTES && !c.contains('\0')
+            }),
+        "falsification_cases must contain at most {MAX_FALSIFICATION_CASES} non-empty entries up to {MAX_FALSIFICATION_CASE_BYTES} bytes each"
+    );
+    Ok(())
 }
 
 pub const MAX_OPERATOR_PLAN_BYTES: usize = 16 * 1024;
@@ -437,15 +453,33 @@ const PACK_FILE_LIMIT: usize = 12;
 const PACK_EXCERPT_BYTES: usize = 3 * 1024;
 const PACK_EXCERPT_LINES: usize = 120;
 
-/// Stage-objective text for an imported plan, bounded so it cannot crowd out the objective.
-fn operator_plan_brief(plan: Option<&OperatorPlan>) -> Option<String> {
+/// Stage-objective text for an imported plan, bounded so it cannot exceed the child objective limit.
+fn operator_plan_brief(plan: Option<&OperatorPlan>, max_bytes: usize) -> Option<String> {
     let plan = plan?;
-    let text: String = plan.text.chars().take(8 * 1024).collect();
-    Some(format!(
+    let header = format!(
         "\n\nOperator-supplied plan (digest {}; follow it where it fits the approved scope and \
-         objective, and report where it does not):\n{text}",
+         objective, and report where it does not):\n",
         &plan.digest[..12.min(plan.digest.len())]
-    ))
+    );
+    if max_bytes <= header.len() {
+        return None;
+    }
+    let body_budget = max_bytes - header.len();
+    let text = if plan.text.len() <= body_budget {
+        plan.text.clone()
+    } else {
+        let notice = "\n...(truncated)";
+        if body_budget <= notice.len() {
+            return None;
+        }
+        let keep = body_budget - notice.len();
+        let mut end = keep.min(plan.text.len());
+        while end > 0 && !plan.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}{}", &plan.text[..end], notice)
+    };
+    Some(format!("{header}{text}"))
 }
 impl Assignment {
     pub fn digest(&self) -> Result<String> {
@@ -3649,6 +3683,20 @@ impl Workflows {
         by: &str,
         source: &str,
     ) -> Result<Workflow> {
+        self.import_plan_with_falsification(id, revision, text, Vec::new(), by, source)
+    }
+
+    /// Imports an operator-written plan along with bounded `falsification_cases` (for example
+    /// promoted from a Mode A Planning Council) into a workflow still awaiting approval.
+    pub fn import_plan_with_falsification(
+        &mut self,
+        id: &str,
+        revision: u64,
+        text: &str,
+        falsification_cases: Vec<String>,
+        by: &str,
+        source: &str,
+    ) -> Result<Workflow> {
         let text = text.trim();
         ensure!(!by.trim().is_empty(), "operator identifier required");
         ensure!(!text.is_empty(), "the plan is empty");
@@ -3657,6 +3705,11 @@ impl Workflows {
             "the plan is {} bytes; at most {MAX_OPERATOR_PLAN_BYTES}",
             text.len()
         );
+        let falsification_cases: Vec<String> = falsification_cases
+            .into_iter()
+            .map(|c| c.trim().to_string())
+            .collect();
+        validate_falsification_cases(&falsification_cases)?;
         let source = match source.trim() {
             "" => "desktop_chat",
             other => other,
@@ -3665,7 +3718,7 @@ impl Workflows {
             source.len() <= 64
                 && source
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b':'),
             "plan source must be a short label such as desktop_chat"
         );
         let plan = OperatorPlan {
@@ -3674,6 +3727,7 @@ impl Workflows {
             imported_by: by.trim().to_string(),
             imported_at: now(),
             source: source.to_string(),
+            falsification_cases,
         };
         self.change(id, revision, "workflow_plan_imported", |w| {
             ensure!(
@@ -4449,18 +4503,24 @@ impl Workflows {
                     let effort = complexity.recommended_effort();
                     let resolved_worker = preset.name.clone();
                     let mut dispatch_objective = objective;
-                    if let Some(brief) = operator_plan_brief(w.assignment.operator_plan.as_ref()) {
-                        dispatch_objective.push_str(&brief);
-                    }
+                    let mut retry_suffix = String::new();
                     if w.steps.len() == active_cursor {
                         if let Some(guidance) = w.resume_guidance.as_deref() {
-                            dispatch_objective
+                            retry_suffix
                                 .push_str(&format!("\n\nOperator retry guidance:\n{guidance}"));
                         }
                         if let Some(brief) = review_comment_brief(&w.resume_review_comments) {
-                            dispatch_objective.push_str(&brief);
+                            retry_suffix.push_str(&brief);
                         }
                     }
+                    let plan_budget =
+                        4096usize.saturating_sub(dispatch_objective.len() + retry_suffix.len());
+                    if let Some(brief) =
+                        operator_plan_brief(w.assignment.operator_plan.as_ref(), plan_budget)
+                    {
+                        dispatch_objective.push_str(&brief);
+                    }
+                    dispatch_objective.push_str(&retry_suffix);
                     let shared = w.assignment.context["workspace_mode"] == "shared_git_v1";
                     let handoff = if let Some(previous) = w.steps.last() {
                         self.validate_step(&w, previous)?;
@@ -4497,6 +4557,15 @@ impl Workflows {
                         Some(&selected_model),
                         Some(effort),
                     );
+                    if preset
+                        .agentlet
+                        .as_ref()
+                        .is_some_and(|a| a.capability == crate::agentlet::Capability::Testgen)
+                        && let Some(plan) = w.assignment.operator_plan.as_ref()
+                        && !plan.falsification_cases.is_empty()
+                    {
+                        child_spec.testgen_falsification_cases = plan.falsification_cases.clone();
+                    }
                     if !preset
                         .agentlet
                         .as_ref()
