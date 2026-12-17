@@ -89,8 +89,14 @@ clforge doctor
 cd /path/to/repo
 clforge init --repo .
 
-# 3. Queue a task (profile auto-detected from current Git checkout when omitted)
-clforge new "Add widget parser" --accept "Unit tests pass"
+# 3. Queue a task (profile auto-detected from current Git checkout when omitted;
+#    attach human-only visual/manual checks with --human-check, repeatable)
+clforge new "Add widget parser" --accept "Unit tests pass" --human-check "Verify mobile layout visually"
+
+# 3b. (Optional) Decompose a broad objective into a validated TaskGraph DAG before approval,
+#     or configure explicit context/output token limits on a preset:
+clforge preset routing my-local-preset --context-limit 32768 --output-limit 4096
+clforge task plan decompose <TASK> --preset my-decomposer --by <NAME>
 
 # 4. List tasks (optionally filtered to the current Git checkout with --here)
 clforge status --here
@@ -133,7 +139,8 @@ clforge council reconcile <COUNCIL> --by "Your name" # marks an interrupted runn
   - `run`, `retry`, `cancel`, and `reconcile` require `--revision` (no `--digest`).
   - `deliver commit` requires `--digest` (no `--revision`).
   Interactive TTY terminals summarize what is being authorized and ask `[y/N]` (exit `130` on decline).
-- **Separate verdicts:** `show` prints `process`, `verification`, and `review` outcomes independently.
+- **Separate verdicts:** `show` prints `process`, `verification`, and `review` outcomes independently, along with any `TaskGraph` node statuses, `human_review_checklist` items, and per-stage `context_allocation` budgets.
+- **Worker-verifiable acceptance:** Keep `--accept` checks locally executable (tests, build, source checks); use `--human-check` for visual/browser checks so workers never block on checks they cannot run. Non-verifiable phrases in `--accept` emit an immediate CLI warning.
 - **Colors:** Supports semantic ANSI colors and disables them automatically under `--json`, `--no-color`, `NO_COLOR`, or non-TTY stdout.
 
 ## Exit codes

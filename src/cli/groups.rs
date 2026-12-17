@@ -69,6 +69,16 @@ pub enum PlanCmd {
         #[arg(long, default_value = "desktop_chat")]
         source: String,
     },
+    /// Run a read-only decomposer preset to split the objective into a validated TaskGraph DAG.
+    Decompose {
+        task: String,
+        #[arg(long)]
+        revision: Option<u64>,
+        #[arg(long)]
+        preset: String,
+        #[arg(long, default_value_t = crate::task_graph::DEFAULT_DECOMPOSE_ATTEMPTS)]
+        max_attempts: usize,
+    },
 }
 
 pub fn handle_task(ctx: &CliContext, args: &TaskArgs) -> Result<()> {
@@ -88,6 +98,18 @@ pub fn handle_task(ctx: &CliContext, args: &TaskArgs) -> Result<()> {
                     file,
                     source,
                 } => helpers::run_workflow_plan_import(ctx, task, *revision, file, source),
+                PlanCmd::Decompose {
+                    task,
+                    revision,
+                    preset,
+                    max_attempts,
+                } => helpers::run_workflow_plan_decompose(
+                    ctx,
+                    task,
+                    *revision,
+                    preset,
+                    *max_attempts,
+                ),
             }
         }
         TaskCmd::SandboxRequest {
@@ -287,6 +309,10 @@ pub enum PresetCmd {
         tier: Option<String>,
         #[arg(long, value_delimiter = ',')]
         allowed_models: Vec<String>,
+        #[arg(long)]
+        context_limit: Option<u32>,
+        #[arg(long)]
+        output_limit: Option<u32>,
     },
     Sandbox {
         name: String,
@@ -354,7 +380,16 @@ pub fn handle_preset(ctx: &CliContext, args: &PresetArgs) -> Result<()> {
             name,
             tier,
             allowed_models,
-        } => helpers::run_preset_routing(ctx, name, tier.as_deref(), allowed_models),
+            context_limit,
+            output_limit,
+        } => helpers::run_preset_routing_with_window(
+            ctx,
+            name,
+            tier.as_deref(),
+            allowed_models,
+            *context_limit,
+            *output_limit,
+        ),
         PresetCmd::Sandbox {
             name,
             clear,

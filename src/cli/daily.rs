@@ -73,6 +73,9 @@ pub struct NewArgs {
     pub verification_timeout_ms: Option<u64>,
     #[arg(long)]
     pub require_clean: Option<bool>,
+    /// Human-review-only checklist item shown during review and never sent to workers (repeatable).
+    #[arg(long = "human-check")]
+    pub human_checks: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -374,6 +377,15 @@ pub fn handle_new(ctx: &CliContext, args: &NewArgs) -> Result<()> {
             }
         }
     };
+    let human_review_checklist: Vec<crate::task_graph::HumanChecklistItem> = args
+        .human_checks
+        .iter()
+        .map(|label| crate::task_graph::HumanChecklistItem {
+            label: label.clone(),
+            category: Some("human_review".into()),
+            source: Some("operator".into()),
+        })
+        .collect();
     let detail = client.create_workflow(&CreateWorkflowRequest {
         profile,
         objective: args.objective.clone(),
@@ -384,11 +396,15 @@ pub fn handle_new(ctx: &CliContext, args: &NewArgs) -> Result<()> {
         generation_idle_timeout_ms: args.generation_idle_timeout_ms,
         verification_timeout_ms: args.verification_timeout_ms,
         require_clean_checkout: args.require_clean,
+        human_review_checklist,
     })?;
     if ctx.json {
         return ctx.printer.print_detail(&detail);
     }
     ctx.printer.print_detail(&detail)?;
+    for warning in crate::task_graph::flag_unverifiable_acceptance(&args.acceptance) {
+        eprintln!("Warning: {warning}");
+    }
     println!(
         "\nNext: {} approve {}",
         ctx.invoked_name,

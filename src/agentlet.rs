@@ -473,6 +473,13 @@ fn grok_end_turn(bytes: &[u8], stderr_path: &Path) -> Result<Value> {
     Ok(doc)
 }
 
+pub fn report_from_receipt(backend: &AgentBackend, receipt: &ProcessReceipt) -> Result<Report> {
+    let payload = extract_json_payload_from_receipt(backend, receipt)?;
+    Report::parse(&payload)
+}
+
+/// Validates a finished CLI receipt and extracts its single trailing JSON payload string.
+/// Shared by specialist `agentlet` reports, read-only `council` seats, and `task_graph` decomposer runs.
 pub(crate) fn extract_json_payload_from_receipt(
     backend: &AgentBackend,
     receipt: &ProcessReceipt,
@@ -626,16 +633,11 @@ pub(crate) fn extract_json_payload_from_receipt(
             answer.trim_end().ends_with(value),
             "agentlet report is not the final CLI content"
         );
-        value
+        value.to_string()
     } else {
-        answer
+        answer.to_string()
     };
-    Ok(report.to_string())
-}
-
-pub fn report_from_receipt(backend: &AgentBackend, receipt: &ProcessReceipt) -> Result<Report> {
-    let payload = extract_json_payload_from_receipt(backend, receipt)?;
-    Report::parse(&payload)
+    Ok(report)
 }
 
 #[derive(Debug, Serialize, Deserialize)]

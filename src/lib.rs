@@ -10,6 +10,7 @@ pub mod cli;
 pub mod cli_config;
 pub mod codex;
 pub mod context;
+pub mod context_alloc;
 pub mod coordination;
 pub mod council;
 pub mod delivery;
@@ -35,6 +36,7 @@ pub mod serve;
 pub mod service;
 pub mod stop;
 pub mod store;
+pub mod task_graph;
 pub mod telemetry;
 pub(crate) mod workflow_workspace;
 

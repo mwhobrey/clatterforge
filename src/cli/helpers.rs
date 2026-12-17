@@ -222,6 +222,12 @@ pub fn render_agent_preset(preset: &AgentPreset) -> String {
             preset.allowed_models.join(", ")
         }
     ));
+    if preset.context_limit.is_some() || preset.output_limit.is_some() {
+        out.push_str(&format!(
+            "window limits:      context={:?}, output={:?}\n",
+            preset.context_limit, preset.output_limit
+        ));
+    }
     out.push_str(&format!(
         "allowed files:      {}\n",
         preset.allowed_files.join(", ")
@@ -943,6 +949,42 @@ pub fn run_workflow_plan_import(
     print_pretty_json(&Workflows::open(&ctx.state)?.import_plan(task, revision, &text, by, source)?)
 }
 
+pub fn run_workflow_plan_decompose(
+    ctx: &CliContext,
+    task: &str,
+    revision: Option<u64>,
+    preset: &str,
+    max_attempts: usize,
+) -> Result<()> {
+    let by = ctx.require_by()?;
+    let mut workflows = Workflows::open(&ctx.state)?;
+    let resolved_rev = match revision {
+        Some(r) => r,
+        None => workflows.get(task)?.revision,
+    };
+    let (wf, outcome) = workflows.decompose(task, resolved_rev, preset, max_attempts, by)?;
+    if ctx.json {
+        return print_pretty_json(&serde_json::json!({
+            "workflow": wf,
+            "assignment_digest": wf.assignment.digest()?,
+            "outcome": outcome,
+        }));
+    }
+    let digest = wf.assignment.digest()?;
+    println!(
+        "decomposed workflow {} (revision {}, digest {digest})",
+        wf.id, wf.revision
+    );
+    if let Some(plan) = &wf.assignment.operator_plan {
+        println!("\n{}", plan.text.trim());
+    }
+    println!(
+        "\nNext: {} approve {} --revision {} --digest {}",
+        ctx.invoked_name, wf.id, wf.revision, digest
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_preset_create(
     ctx: &CliContext,
@@ -1071,22 +1113,48 @@ pub fn run_preset_routing(
     tier: Option<&str>,
     allowed_models: &[String],
 ) -> Result<()> {
-    let parsed_tier = match tier.map(str::trim).filter(|t| !t.is_empty()) {
-        None | Some("auto") | Some("none") => None,
-        Some("local") => Some(ModelTier::Local),
-        Some("fast") => Some(ModelTier::Fast),
-        Some("standard") => Some(ModelTier::Standard),
-        Some("frontier") => Some(ModelTier::Frontier),
-        Some(other) => {
-            bail!("unknown model tier '{other}'; expected one of: local, fast, standard, frontier")
+    run_preset_routing_with_window(ctx, name, tier, allowed_models, None, None)
+}
+
+pub fn run_preset_routing_with_window(
+    ctx: &CliContext,
+    name: &str,
+    tier: Option<&str>,
+    allowed_models: &[String],
+    context_limit: Option<u32>,
+    output_limit: Option<u32>,
+) -> Result<()> {
+    let presets = AgentPresets::open(&ctx.state)?;
+    let preset = if (context_limit.is_some() || output_limit.is_some())
+        && tier.is_none()
+        && allowed_models.is_empty()
+    {
+        presets.set_window(name, context_limit, output_limit)?
+    } else {
+        let parsed_tier = match tier.map(str::trim).filter(|t| !t.is_empty()) {
+            None | Some("auto") | Some("none") => None,
+            Some("local") => Some(ModelTier::Local),
+            Some("fast") => Some(ModelTier::Fast),
+            Some("standard") => Some(ModelTier::Standard),
+            Some("frontier") => Some(ModelTier::Frontier),
+            Some(other) => {
+                bail!(
+                    "unknown model tier '{other}'; expected one of: local, fast, standard, frontier"
+                )
+            }
+        };
+        let cleaned: Vec<String> = allowed_models
+            .iter()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .collect();
+        let updated = presets.set_routing_policy(name, parsed_tier, cleaned)?;
+        if context_limit.is_some() || output_limit.is_some() {
+            presets.set_window(name, context_limit, output_limit)?
+        } else {
+            updated
         }
     };
-    let cleaned: Vec<String> = allowed_models
-        .iter()
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty())
-        .collect();
-    let preset = AgentPresets::open(&ctx.state)?.set_routing_policy(name, parsed_tier, cleaned)?;
     if ctx.json {
         print_pretty_json(&preset)
     } else {

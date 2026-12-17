@@ -79,6 +79,7 @@ pub struct CreateWorkflowRequest {
     pub generation_idle_timeout_ms: Option<u64>,
     pub verification_timeout_ms: Option<u64>,
     pub require_clean_checkout: Option<bool>,
+    pub human_review_checklist: Vec<crate::task_graph::HumanChecklistItem>,
 }
 
 pub struct ForgeClient {
@@ -297,7 +298,7 @@ impl ForgeClient {
                 } else {
                     None
                 };
-                let w = workflows.create_with_overrides(
+                let w = workflows.create_with_options(
                     &req.profile,
                     req.objective.clone(),
                     req.acceptance.clone(),
@@ -309,6 +310,7 @@ impl ForgeClient {
                         soft_timeouts: None,
                         require_clean_checkout: req.require_clean_checkout,
                     },
+                    req.human_review_checklist.clone(),
                 )?;
                 TaskService::open(&self.state_dir)?
                     .detail(&w.id, None)
@@ -326,6 +328,7 @@ impl ForgeClient {
                     generation_idle_timeout_ms: Option<u64>,
                     verification_timeout_ms: Option<u64>,
                     require_clean_checkout: Option<bool>,
+                    human_review_checklist: &'a [crate::task_graph::HumanChecklistItem],
                 }
                 self.http_post(
                     "/api/workflows",
@@ -339,6 +342,7 @@ impl ForgeClient {
                         generation_idle_timeout_ms: req.generation_idle_timeout_ms,
                         verification_timeout_ms: req.verification_timeout_ms,
                         require_clean_checkout: req.require_clean_checkout,
+                        human_review_checklist: &req.human_review_checklist,
                     },
                 )
             }

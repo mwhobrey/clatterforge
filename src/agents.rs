@@ -133,6 +133,12 @@ pub struct AgentSpec {
     /// `npm ci` then `npm run build`. Part of the assignment, so approval covers them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_setup: Option<WorkspaceSetup>,
+    /// Extra read-only context file paths prioritized for this task (beyond `verification_files`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_files: Vec<String>,
+    /// Pre-dispatch token-aware context allocation recorded for step evidence and local workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_allocation: Option<crate::context_alloc::ContextAllocation>,
     /// Workflow-promoted falsification cases forwarded to `Capability::Testgen` workers via
     /// `agentlet::Input` (outside the 4 KiB `objective` bound).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1131,19 +1137,57 @@ impl LocalAgentPolicy {
             args,
         }
     }
+    pub(crate) fn payload_command(&self, payload_path: &Path, model: &str) -> PinnedCommand {
+        let selected_model = if model.trim().is_empty() {
+            self.model.clone()
+        } else {
+            model.to_string()
+        };
+        let is_conductor_bin = self
+            .executable
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.starts_with("dev-conductor") || s.starts_with("clatterforge"));
+        let first_arg = if is_conductor_bin {
+            "__local-agent-worker"
+        } else {
+            "--local-worker"
+        };
+        let mut args = vec![
+            first_arg.into(),
+            "--model".into(),
+            selected_model,
+            "--endpoint".into(),
+            self.endpoint.clone(),
+            "--payload-file".into(),
+            payload_path.to_string_lossy().into_owned(),
+        ];
+        if let Some(digest) = &self.expected_artifact_digest {
+            args.push("--expected-digest".into());
+            args.push(digest.clone());
+        }
+        PinnedCommand {
+            executable: self.executable.clone(),
+            args,
+        }
+    }
 }
 
 const LOCAL_CONTEXT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const LOCAL_CONTEXT_MANIFEST_MAX_BYTES: usize = 512 * 1024;
+const LOCAL_PAYLOAD_FILE_MAX_BYTES: usize = 512 * 1024;
 const LOCAL_COUNCIL_PAYLOAD_MAX_BYTES: usize = 256 * 1024;
 
 #[derive(Deserialize)]
-struct LocalCouncilPayload {
+struct LocalJsonPayload {
     system_prompt: String,
     user_payload: serde_json::Value,
 }
 
-fn call_local_model_chat(
+/// Sends a single deterministic `/api/chat` request to a local Ollama endpoint (with optional
+/// pinned artifact digest verification on `/api/tags`) and collects the streamed assistant text.
+pub(crate) fn call_local_model_chat(
     endpoint: &str,
     model: &str,
     expected_digest: Option<&str>,
@@ -1159,6 +1203,8 @@ fn call_local_model_chat(
         .build()?;
     let body_text = rt.block_on(async {
         let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             // The host's approved generation/idle limits are the real bound and kill this
             // process when exceeded. This is only a backstop, set above the longest onboard
             // profile (600 s low-spec) so it never undercuts an approved budget.
@@ -1167,8 +1213,12 @@ fn call_local_model_chat(
 
         // Enforce the pinned artifact digest (`O1`) before dispatching generation.
         if let Some(expected) = expected_digest {
-            let normalize =
-                |d: &str| d.trim().strip_prefix("sha256:").unwrap_or(d.trim()).to_ascii_lowercase();
+            let normalize = |d: &str| {
+                d.trim()
+                    .strip_prefix("sha256:")
+                    .unwrap_or(d.trim())
+                    .to_ascii_lowercase()
+            };
             let expected_norm = normalize(expected);
             let tags_resp = client
                 .get(&tags_url)
@@ -1364,13 +1414,29 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
-    let prompt = flag("-p").context("missing -p prompt")?;
     let model = flag("--model").context("missing --model")?;
-    let workspace = PathBuf::from(flag("--workspace").context("missing --workspace")?);
     let endpoint = flag("--endpoint").unwrap_or_else(|| "http://127.0.0.1:11434".into());
     let expected_digest = flag("--expected-digest").filter(|d| !d.trim().is_empty());
 
-    if let Some(payload_path) = flag("--council-payload") {
+    // Read-only structured JSON inference modes used by TaskGraph decomposition (`--payload-file`)
+    // and Council seats (`--council-payload`).
+    let payload_req = if let Some(payload_path) = flag("--payload-file") {
+        use std::io::Read as _;
+        let mut raw = Vec::new();
+        fs::File::open(&payload_path)
+            .with_context(|| format!("cannot read payload file {payload_path}"))?
+            .take(LOCAL_PAYLOAD_FILE_MAX_BYTES as u64 + 1)
+            .read_to_end(&mut raw)
+            .with_context(|| format!("cannot read payload file {payload_path}"))?;
+        ensure!(
+            raw.len() <= LOCAL_PAYLOAD_FILE_MAX_BYTES,
+            "local payload file exceeds {LOCAL_PAYLOAD_FILE_MAX_BYTES} bytes"
+        );
+        let payload: LocalJsonPayload =
+            serde_json::from_slice(&raw).context("invalid local payload JSON")?;
+        let user_content = serde_json::to_string(&payload.user_payload)?;
+        Some((payload.system_prompt, user_content))
+    } else if let Some(payload_path) = flag("--council-payload") {
         let mut raw = Vec::new();
         {
             use std::io::Read as _;
@@ -1385,17 +1451,22 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
             raw.len() <= LOCAL_COUNCIL_PAYLOAD_MAX_BYTES,
             "council payload exceeds {LOCAL_COUNCIL_PAYLOAD_MAX_BYTES} bytes"
         );
-        let payload: LocalCouncilPayload =
+        let payload: LocalJsonPayload =
             serde_json::from_slice(&raw).context("invalid council payload JSON")?;
         let user_content = match &payload.user_payload {
             serde_json::Value::String(s) => s.clone(),
             other => serde_json::to_string(other)?,
         };
+        Some((payload.system_prompt, user_content))
+    } else {
+        None
+    };
+    if let Some((system_prompt, user_content)) = payload_req {
         let content = call_local_model_chat(
             &endpoint,
             &model,
             expected_digest.as_deref(),
-            &payload.system_prompt,
+            &system_prompt,
             &user_content,
         )?;
         let extracted = crate::orchestration::extract_single_json_object(&content)
@@ -1412,10 +1483,19 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
         return Ok(0);
     }
 
+    let prompt = flag("-p").context("missing -p prompt")?;
+    let workspace = PathBuf::from(flag("--workspace").context("missing --workspace")?);
     // Collect explicitly passed `--allowed-file <path>` flags first (`O2`), falling back to
     // prompt extraction only when invoked manually without explicit flags.
+    #[derive(Clone)]
+    struct PlannedContextItem {
+        path: String,
+        max_bytes: Option<usize>,
+        omit_reason: Option<String>,
+    }
     let mut allowed_files: Vec<String> = Vec::new();
-    let mut context_files: Vec<String> = Vec::new();
+    let mut context_entries: Vec<PlannedContextItem> = Vec::new();
+    let mut manifest_budget_cap: Option<usize> = None;
     let mut arg_iter = args.iter();
     while let Some(arg) = arg_iter.next() {
         if arg == "--allowed-file"
@@ -1429,8 +1509,16 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
             && let Some(val) = arg_iter.next()
         {
             let trimmed = val.trim();
-            if !trimmed.is_empty() && !context_files.iter().any(|existing| existing == trimmed) {
-                context_files.push(trimmed.to_string());
+            if !trimmed.is_empty()
+                && !context_entries
+                    .iter()
+                    .any(|existing| existing.path == trimmed)
+            {
+                context_entries.push(PlannedContextItem {
+                    path: trimmed.to_string(),
+                    max_bytes: None,
+                    omit_reason: None,
+                });
             }
         } else if arg == "--context-manifest"
             && let Some(val) = arg_iter.next()
@@ -1451,13 +1539,41 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
                 raw.len() <= LOCAL_CONTEXT_MANIFEST_MAX_BYTES,
                 "context manifest exceeds {LOCAL_CONTEXT_MANIFEST_MAX_BYTES} bytes"
             );
-            let listed: Vec<String> =
+            let manifest: crate::context_alloc::LocalContextManifest =
                 serde_json::from_slice(&raw).context("invalid context manifest")?;
-            for item in listed {
-                let trimmed = item.trim();
-                if !trimmed.is_empty() && !context_files.iter().any(|existing| existing == trimmed)
-                {
-                    context_files.push(trimmed.to_string());
+            match manifest {
+                crate::context_alloc::LocalContextManifest::Legacy(listed) => {
+                    for item in listed {
+                        let trimmed = item.trim();
+                        if !trimmed.is_empty()
+                            && !context_entries
+                                .iter()
+                                .any(|existing| existing.path == trimmed)
+                        {
+                            context_entries.push(PlannedContextItem {
+                                path: trimmed.to_string(),
+                                max_bytes: None,
+                                omit_reason: None,
+                            });
+                        }
+                    }
+                }
+                crate::context_alloc::LocalContextManifest::Allocated { max_bytes, entries } => {
+                    manifest_budget_cap = Some(max_bytes.min(LOCAL_CONTEXT_MAX_BYTES));
+                    for entry in entries {
+                        let trimmed = entry.path.trim();
+                        if !trimmed.is_empty()
+                            && !context_entries
+                                .iter()
+                                .any(|existing| existing.path == trimmed)
+                        {
+                            context_entries.push(PlannedContextItem {
+                                path: trimmed.to_string(),
+                                max_bytes: entry.max_bytes,
+                                omit_reason: entry.omit_reason,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1485,17 +1601,20 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
         }
     }
 
-    let mut context_budget = LOCAL_CONTEXT_MAX_BYTES;
+    let mut context_budget = manifest_budget_cap.unwrap_or(LOCAL_CONTEXT_MAX_BYTES);
     // Reads at most the remaining budget plus one byte, so a file that grew after any metadata
     // check cannot be loaded whole, and charges the bytes actually kept. `Err` only for an
-    // editable file that cannot fit; a read-only file that cannot be shown is reported as
-    // omitted so the model still knows the path exists and can defer on it.
+    // editable file that cannot fit; a read-only file that exceeds its cap is excerpted when
+    // requested by `Allocated`, or reported as omitted so the model knows it exists.
     enum ContextRead {
         Text(String),
         Missing,
-        Omitted(&'static str),
+        Omitted(String),
     }
-    let mut read_bounded = |rel: &str, required: bool| -> Result<Option<ContextRead>> {
+    let mut read_bounded = |rel: &str,
+                            required: bool,
+                            excerpt_cap: Option<usize>|
+     -> Result<Option<ContextRead>> {
         use std::io::Read as _;
         let Ok(full) = safe_file(&workspace, rel) else {
             return Ok(None);
@@ -1504,43 +1623,70 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
             return Ok(Some(ContextRead::Missing));
         }
         let Ok(file) = fs::File::open(&full) else {
-            return Ok(Some(ContextRead::Omitted("unreadable")));
+            return Ok(Some(ContextRead::Omitted("unreadable".into())));
         };
         let mut buf = Vec::new();
-        if file
-            .take(context_budget as u64 + 1)
-            .read_to_end(&mut buf)
-            .is_err()
-        {
-            return Ok(Some(ContextRead::Omitted("unreadable")));
+        let read_limit = if excerpt_cap.is_some() && !required {
+            LOCAL_CONTEXT_MAX_BYTES as u64 + 1
+        } else {
+            context_budget as u64 + 1
+        };
+        if file.take(read_limit).read_to_end(&mut buf).is_err() {
+            return Ok(Some(ContextRead::Omitted("unreadable".into())));
         }
-        if buf.len() > context_budget {
+        let Ok(text) = String::from_utf8(buf) else {
+            return Ok(Some(ContextRead::Omitted("not UTF-8 text".into())));
+        };
+        if let Some(cap) = excerpt_cap
+            && !required
+        {
+            let allowed_bytes = cap.min(context_budget);
+            if allowed_bytes < 128 {
+                return Ok(Some(ContextRead::Omitted(
+                    "too large for the context budget".into(),
+                )));
+            }
+            if text.len() > allowed_bytes {
+                let (excerpt, _, _) =
+                    crate::context_alloc::excerpt_text_to_bytes(&text, allowed_bytes);
+                let out = format!("[excerpted]\n{excerpt}");
+                context_budget = context_budget.saturating_sub(out.len().min(allowed_bytes));
+                return Ok(Some(ContextRead::Text(out)));
+            }
+            context_budget = context_budget.saturating_sub(text.len());
+            return Ok(Some(ContextRead::Text(text)));
+        }
+        if text.len() > context_budget {
             ensure!(
                 !required,
                 "context file {rel} does not fit the local worker's {LOCAL_CONTEXT_MAX_BYTES}-byte context budget; narrow the scope or protected files"
             );
             return Ok(Some(ContextRead::Omitted(
-                "too large for the context budget",
+                "too large for the context budget".into(),
             )));
         }
-        let Ok(text) = String::from_utf8(buf) else {
-            return Ok(Some(ContextRead::Omitted("not UTF-8 text")));
-        };
         context_budget -= text.len();
         Ok(Some(ContextRead::Text(text)))
     };
     let mut file_context = serde_json::Map::new();
     for rel in &allowed_files {
-        if let Some(ContextRead::Text(text)) = read_bounded(rel, true)? {
+        if let Some(ContextRead::Text(text)) = read_bounded(rel, true, None)? {
             file_context.insert(rel.clone(), serde_json::Value::String(text));
         }
     }
     let mut read_only_context = serde_json::Map::new();
-    for rel in &context_files {
-        if allowed_files.iter().any(|a| a == rel) {
+    for entry in &context_entries {
+        if allowed_files.iter().any(|a| a == &entry.path) {
             continue;
         }
-        let value = match read_bounded(rel, false)? {
+        if let Some(reason) = &entry.omit_reason {
+            read_only_context.insert(
+                entry.path.clone(),
+                serde_json::Value::String(format!("[omitted: {reason}]")),
+            );
+            continue;
+        }
+        let value = match read_bounded(&entry.path, false, entry.max_bytes)? {
             Some(ContextRead::Text(text)) => text,
             // An empty string marks a path that does not exist yet, such as a file a sibling
             // worker is about to create; the model must still be able to defer on it.
@@ -1548,13 +1694,13 @@ pub fn run_local_agent_worker(args: &[String]) -> Result<i32> {
             Some(ContextRead::Omitted(why)) => format!("[omitted: {why}]"),
             None => continue,
         };
-        read_only_context.insert(rel.clone(), serde_json::Value::String(value));
+        read_only_context.insert(entry.path.clone(), serde_json::Value::String(value));
     }
 
     let system_prompt = "You are a local coding worker inside Clatterforge. Return ONLY one JSON object with no markdown fences or extra commentary:\n\
         - To implement changes within your allowed_files: {\"outcome\":\"completed\",\"summary\":\"what you changed\",\"files\":[{\"path\":\"relative/path\",\"contents\":\"full new file contents\"}]}\n\
         - If you cannot implement your allowed_files because a prerequisite file in read_only_context has an outdated or unimplemented stub interface that must be updated first, defer by returning: {\"outcome\":\"deferred\",\"summary\":\"why you are deferring\",\"blocked_on_paths\":[\"relative/path/in/read_only_context\"],\"next_objective\":\"what the prerequisite file must implement\",\"files\":[]}\n\
-        In read_only_context an empty string means the file does not exist yet (a sibling worker may create it) and a value starting with \"[omitted:\" means its content was left out; you may still defer on either path. Only edit files in the allowed_files list.";
+        In read_only_context an empty string means the file does not exist yet (a sibling worker may create it), a value starting with \"[excerpted]\" shows key head/tail lines from a larger file, and a value starting with \"[omitted:\" means its content was left out; you may still defer on any path. Only edit files in the allowed_files list.";
     let user_payload = serde_json::json!({
         "task_prompt": prompt,
         "allowed_files": allowed_files,
@@ -2350,6 +2496,7 @@ impl Agents {
             .allowed_files
             .iter()
             .chain(spec.verification_files.iter())
+            .chain(spec.context_files.iter())
         {
             validate_path(path)?;
         }
@@ -3585,24 +3732,40 @@ impl Agents {
                 command.args.push("--allowed-file".into());
                 command.args.push(allowed.clone());
             }
-            let mut context_set: Vec<String> = task.assignment.spec.verification_files.clone();
-            if let Some(shared) = &task.assignment.shared_workspace {
-                for cand in &shared.candidate_scope {
-                    if !context_set.contains(cand) {
-                        context_set.push(cand.clone());
+            let manifest_bytes: Option<Vec<u8>> =
+                if let Some(alloc) = &task.assignment.spec.context_allocation {
+                    Some(serde_json::to_vec(
+                        &crate::context_alloc::to_local_context_manifest(alloc),
+                    )?)
+                } else {
+                    let mut context_set: Vec<String> = task.assignment.spec.context_files.clone();
+                    for v in &task.assignment.spec.verification_files {
+                        if !context_set.contains(v) {
+                            context_set.push(v.clone());
+                        }
                     }
-                }
-            }
-            let context_paths: Vec<String> = context_set
-                .into_iter()
-                .filter(|p| !task.assignment.spec.allowed_files.contains(p))
-                .collect();
-            if !context_paths.is_empty() {
+                    if let Some(shared) = &task.assignment.shared_workspace {
+                        for cand in &shared.candidate_scope {
+                            if !context_set.contains(cand) {
+                                context_set.push(cand.clone());
+                            }
+                        }
+                    }
+                    let context_paths: Vec<String> = context_set
+                        .into_iter()
+                        .filter(|p| !task.assignment.spec.allowed_files.contains(p))
+                        .collect();
+                    if context_paths.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::to_vec(&context_paths)?)
+                    }
+                };
+            if let Some(bytes) = manifest_bytes {
                 let manifest = std::env::temp_dir().join(format!(
                     "clatterforge-context-{}.json",
                     uuid::Uuid::new_v4()
                 ));
-                let bytes = serde_json::to_vec(&context_paths)?;
                 ensure!(
                     bytes.len() <= LOCAL_CONTEXT_MANIFEST_MAX_BYTES,
                     "protected and sibling context file list exceeds {LOCAL_CONTEXT_MANIFEST_MAX_BYTES} bytes"
@@ -4356,6 +4519,8 @@ mod tests {
             sandbox: None,
             worker_env: None,
             workspace_setup: None,
+            context_files: Vec::new(),
+            context_allocation: None,
             testgen_falsification_cases: Vec::new(),
         };
         let text = serde_json::to_string(&spec).unwrap();
@@ -4487,6 +4652,8 @@ gemini-4-argon-medium\tGemini 4 Argon (Medium)\n";
                     sandbox: None,
                     worker_env: None,
                     workspace_setup: None,
+                    context_files: Vec::new(),
+                    context_allocation: None,
                     testgen_falsification_cases: Vec::new(),
                 },
                 AgentBackend::Agy(AgyAgentPolicy {
@@ -4628,6 +4795,8 @@ gemini-4-argon-medium\tGemini 4 Argon (Medium)\n";
                         }],
                         timeout_ms: 30_000,
                     }),
+                    context_files: Vec::new(),
+                    context_allocation: None,
                     testgen_falsification_cases: Vec::new(),
                 },
                 AgentBackend::Agy(AgyAgentPolicy {

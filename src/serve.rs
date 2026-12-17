@@ -467,6 +467,8 @@ struct WorkflowBody {
     soft_timeouts: Option<bool>,
     #[serde(default)]
     require_clean_checkout: Option<bool>,
+    #[serde(default)]
+    human_review_checklist: Vec<crate::task_graph::HumanChecklistItem>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1068,7 +1070,7 @@ async fn post_workflow(
         } else {
             None
         };
-        let w = workflows.create_with_overrides(
+        let w = workflows.create_with_options(
             &body.profile,
             body.objective,
             body.acceptance,
@@ -1080,6 +1082,7 @@ async fn post_workflow(
                 soft_timeouts: body.soft_timeouts,
                 require_clean_checkout: body.require_clean_checkout,
             },
+            body.human_review_checklist,
         )?;
         TaskService::open(&root)?.detail(&w.id, None)
     })
@@ -4153,6 +4156,8 @@ mod tests {
             sandbox: None,
             worker_env: None,
             workspace_setup: None,
+            context_files: Vec::new(),
+            context_allocation: None,
             testgen_falsification_cases: Vec::new(),
         };
         let backend = crate::agents::AgentBackend::Local(
