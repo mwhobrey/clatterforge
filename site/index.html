@@ -60,7 +60,7 @@
     </div>
 
     <div class="hero-text">
-      <p class="lede">You approve the scope. Local workers write the change in their own Git worktree. Tests stay protected by default. You review the diff, independent test results and specialist review coverage. <strong>Accept the result, then explicitly apply it to your project when you are ready.</strong></p>
+      <p class="lede">You approve the scope — optionally decomposed into a host-validated TaskGraph or cross-examined by a read-only multi-model council. Local workers write the change in their own Git worktree with token-aware context sizing. Tests stay protected by default. You review the diff, independent test results, specialist coverage and your human review checklist. <strong>Accept the result, then explicitly apply it to your project when you are ready.</strong></p>
       <div class="cta">
         <a class="btn btn-primary" href="#parts">Get v{{VERSION}}</a>
         <a class="btn btn-line" href="{{REPO}}">Read the source</a>
@@ -137,21 +137,28 @@
           <td class="op">010</td>
           <th scope="row">Objective</th>
           <td data-label="Work center">You</td>
-          <td data-label="Records">Repository context and the exact base commit</td>
+          <td data-label="Records">Repository context, verifiable acceptance, human review checklist and exact base commit</td>
           <td data-label="Inspection" class="insp">—</td>
+        </tr>
+        <tr>
+          <td class="op">015</td>
+          <th scope="row">Pre-flight (optional)</th>
+          <td data-label="Work center">Decomposer / Council</td>
+          <td data-label="Records">Host-validated TaskGraph DAG or Mode A council dossier and falsification cases</td>
+          <td data-label="Inspection" class="insp">Bound to plan</td>
         </tr>
         <tr>
           <td class="op">020</td>
           <th scope="row">Approval</th>
           <td data-label="Work center">You</td>
-          <td data-label="Records">Scope, worker, verifier and limits, bound to one revision</td>
+          <td data-label="Records">Scope, worker, verifier, plan and limits, bound to one revision</td>
           <td data-label="Inspection" class="insp sign">Signed off</td>
         </tr>
         <tr>
           <td class="op">030</td>
           <th scope="row">Supervised run</th>
           <td data-label="Work center">Worker cell</td>
-          <td data-label="Records">Owned process tree, timeouts, logs; a crash leaves evidence, never a rerun</td>
+          <td data-label="Records">Owned process tree, token-aware context allocation, timeouts and logs; a crash leaves evidence, never a rerun</td>
           <td data-label="Inspection" class="insp">—</td>
         </tr>
         <tr>
@@ -160,6 +167,13 @@
           <td data-label="Work center">Independent verifier</td>
           <td data-label="Records">Exit code and output, separate from anything the agent claims</td>
           <td data-label="Inspection" class="insp pass">Pass / fail</td>
+        </tr>
+        <tr>
+          <td class="op">045</td>
+          <th scope="row">Council review (optional)</th>
+          <td data-label="Work center">Multi-model Council</td>
+          <td data-label="Records">Read-only 2-round cross-examination, unresolved disputes and falsification cases</td>
+          <td data-label="Inspection" class="insp sign">Dossier</td>
         </tr>
         <tr>
           <td class="op">050</td>
@@ -184,6 +198,8 @@
       <li class="held"><span class="verdict">Held</span><span>Workers run as owned process trees with timeouts and a global stop.</span></li>
       <li class="held"><span class="verdict">Held</span><span>After a crash a task is reconciled as unknown. It is never silently rerun.</span></li>
       <li class="held"><span class="verdict">Held</span><span>Verification is independent of the worker's own claims.</span></li>
+      <li class="held"><span class="verdict">Held</span><span>Council seats and TaskGraph decomposers use read-only flags where supported plus a post-exit zero-diff check; any worktree change or commit fails the run.</span></li>
+      <li class="held"><span class="verdict">Held</span><span>Human review checklist items stay out of worker prompts and appear only at review time.</span></li>
       <li class="held"><span class="verdict">Held</span><span>Workers see an allowlisted environment. Tokens in your shell stay out.</span></li>
       <li class="held"><span class="verdict">Held</span><span>Only the main forge changes policy. Edge clients cannot widen their scope.</span></li>
       <li class="not"><span class="verdict">Not held</span><span>A worktree isolates Git changes. It does not sandbox the agent's process.</span></li>
@@ -223,7 +239,7 @@
         <div class="asm">
           <p class="callout">D</p>
           <h3>Unified CLI <code>clatterforge · clforge · clatter</code></h3>
-          <p>Daily-driver terminal loop, read-only <code>doctor</code>, shell completions with opt-in <code>forge</code> alias, and hybrid local/HTTP mode.</p>
+          <p>Daily-driver terminal loop, <code>council</code> and <code>task plan decompose</code> workflows, read-only <code>doctor</code>, shell completions with opt-in <code>forge</code> alias, and hybrid local/HTTP mode.</p>
           <p class="asm-os">Windows · macOS · Linux</p>
         </div>
       </div>
