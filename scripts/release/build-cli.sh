@@ -36,11 +36,12 @@ fi
 if [ $skip_build -eq 0 ]; then
     echo '== standalone CLI binaries (release)'
     CARGO_TARGET_DIR=$target_root cargo build --release --locked \
-        --manifest-path "$repo/Cargo.toml" --bin clatterforge --bin clforge --bin clatter
+        --manifest-path "$repo/Cargo.toml" -p clatterforge -p clatterforge-edge
 fi
 
 release_dir=$target_root/release
 [ -x "$release_dir/clatterforge" ] || { echo "missing binary: $release_dir/clatterforge" >&2; exit 1; }
+[ -x "$release_dir/clatterforge-edge" ] || { echo "missing binary: $release_dir/clatterforge-edge" >&2; exit 1; }
 
 triple=$(rustc -vV | sed -n 's/^host: //p')
 archive_base="clatterforge-cli-${version}-${triple}"
@@ -49,8 +50,7 @@ trap 'rm -rf "$stage_dir"' EXIT
 payload_dir="$stage_dir/$archive_base"
 mkdir -p "$payload_dir/bin"
 
-cp "$release_dir/clatterforge" "$payload_dir/bin/clatterforge"
-chmod 755 "$payload_dir/bin/clatterforge"
+install -m 755 "$release_dir/clatterforge" "$release_dir/clatterforge-edge" "$payload_dir/bin/"
 ln -s clatterforge "$payload_dir/bin/clforge"
 ln -s clatterforge "$payload_dir/bin/clatter"
 
@@ -61,16 +61,15 @@ done
 
 cat > "$payload_dir/install-cli.sh" <<'EOF'
 #!/bin/sh
-# Installs Clatterforge CLI (`clatterforge`, `clforge`, `clatter`) into PREFIX (default ~/.local/bin).
+# Installs the Clatterforge CLI and Spark into PREFIX (default ~/.local/bin).
 set -eu
 script_dir=$(cd "$(dirname "$0")" && pwd -P)
 dest=${PREFIX:-"$HOME/.local/bin"}
 mkdir -p "$dest"
-cp "$script_dir/bin/clatterforge" "$dest/clatterforge"
-chmod 755 "$dest/clatterforge"
+install -m 755 "$script_dir/bin/clatterforge" "$script_dir/bin/clatterforge-edge" "$dest/"
 ln -sf clatterforge "$dest/clforge"
 ln -sf clatterforge "$dest/clatter"
-echo "Installed clatterforge, clforge, and clatter to $dest"
+echo "Installed clatterforge, clforge, clatter, and clatterforge-edge to $dest"
 case ":${PATH}:" in
     *":$dest:"*) ;;
     *) echo "Add $dest to PATH: export PATH=\"$dest:\$PATH\"" ;;

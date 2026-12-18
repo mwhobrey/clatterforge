@@ -85,7 +85,7 @@ $savedRustFlags = $env:RUSTFLAGS
 $env:RUSTFLAGS = (@($env:RUSTFLAGS, '-C target-feature=+crt-static') | Where-Object { $_ }) -join ' '
 Push-Location $repo
 try {
-    cargo build --release --locked -p clatterforge
+    cargo build --release --locked -p clatterforge -p clatterforge-edge
     if ($LASTEXITCODE -ne 0) { throw 'backend build failed' }
 } finally {
     Pop-Location

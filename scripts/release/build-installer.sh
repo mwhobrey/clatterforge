@@ -80,7 +80,7 @@ json.dump(override, open(path, 'w'))
 PY
 
 echo '== backend (release)'
-CARGO_TARGET_DIR=$target_root/installer cargo build --release --locked -p clatterforge \
+CARGO_TARGET_DIR=$target_root/installer cargo build --release --locked -p clatterforge -p clatterforge-edge \
     --manifest-path "$repo/Cargo.toml"
 triple=$(rustc -vV | sed -n 's/^host: //p')
 mkdir -p "$tauri_dir/binaries"

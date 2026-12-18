@@ -99,7 +99,9 @@ The workflow is linted (actionlint) and the merge script is unit-tested (`script
 
 ## Standalone CLI archives
 
-Alongside the desktop installers, standalone CLI archives (`clatterforge`, `clforge`, and `clatter`) can be built and smoke-tested locally or in the release workflow:
+Alongside the desktop installers, standalone CLI archives include `clatterforge`, `clforge`, `clatter` and the Spark MCP adapter (`clatterforge-edge`). The release workflow runs each archive's install helper into a temporary directory and smoke-tests the installed commands. The Spark check connects to a disposable loopback forge through MCP stdio, verifies an authenticated call and checks that revocation takes effect on the same connection.
+
+To build and smoke-test locally:
 
 ```powershell
 # Windows standalone zip + install-cli.ps1 + sha256

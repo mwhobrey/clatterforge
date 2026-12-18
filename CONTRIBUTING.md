@@ -30,7 +30,7 @@ cargo +1.90.0 check --locked --manifest-path gui/src-tauri/Cargo.toml
 
 Changes to process supervision or the managed host should also pass the managed-host test against a debug build: `python scripts/test-managed-host.py target/debug/clatterforge.exe` on Windows, `python3 scripts/test-managed-host.py target/debug/clatterforge` on Linux and macOS.
 
-Hosted CI does not cover every platform equally: it runs the full suite and the managed-host test on Windows, clippy, builds and library tests on Linux, and nothing on macOS. When a change touches platform-specific code (process supervision, sandboxing, packaging), say in the pull request which platforms you ran the full suite on.
+Hosted CI runs the full suite and the managed-host test on Windows, and runs Clippy, builds and library tests on Linux. It smoke-tests the CLI and Spark on Windows, Linux, and both Apple silicon and Intel macOS. For platform-specific changes, record the platform and checks you ran in the pull request.
 
 Keep test repositories and state isolated. Test meaningful failures and recovery without real providers; record real-provider trials separately because they consume credits and may access credentials.
 

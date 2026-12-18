@@ -1,7 +1,7 @@
-//! `clatterforge-edge`: the M12.0 Phase 1 lightweight Linux edge adapter. Launched over
+//! `clatterforge-edge`: the lightweight Spark adapter. Launched over
 //! MCP stdio exactly like `clatterforge mcp-serve`, presenting the identical
 //! `conductor_*` tool contract (`clatterforge-protocol`) — but every call is forwarded over an
-//! authenticated HTTP request to the main Windows Clatterforge's `/api/edge/tools/call`
+//! authenticated HTTP request to the main forge's `/api/edge/tools/call`
 //! route (`src/serve.rs`) instead of touching a local task database. This binary owns no
 //! task state, execution state, repository lease, approval grant, or coding-agent process
 //! — see `docs/m12/M12_0_ARCHITECTURE.md` for the full "edge must not own" list.
@@ -34,6 +34,7 @@ use std::{path::PathBuf, time::Duration};
 #[derive(Parser, Debug)]
 #[command(
     name = "clatterforge-edge",
+    version,
     about = "Clatterforge Spark: lightweight MCP adapter forwarding conductor_* tool calls to the main forge"
 )]
 struct Cli {

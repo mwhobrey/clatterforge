@@ -119,7 +119,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           VERSION: ${{ needs.check.outputs.version }}
         run: scripts/release/build-installer.ps1 -OutDir dist/release -Notes "Clatterforge $env:VERSION"
-      - name: Package and smoke-test Windows standalone CLI
+      - name: Package and smoke-test Windows standalone CLI and Spark
         if: matrix.name == 'windows'
         shell: pwsh
         env:
@@ -131,7 +131,10 @@ jobs:
           $extract = Join-Path $env:RUNNER_TEMP 'smoke-cli-win'
           if (Test-Path $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }
           Expand-Archive -Path $zip.FullName -DestinationPath $extract -Force
-          python scripts/release/smoke-cli.py $extract --expected-version $env:VERSION
+          $install = Join-Path $extract 'installed'
+          & (Join-Path $extract 'install-cli.ps1') -InstallDir $install -NoPath
+          python scripts/release/smoke-cli.py $install --expected-version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'standalone CLI and Spark smoke test failed' }
           Remove-Item -LiteralPath $extract -Recurse -Force
       - name: Apple notarization key
         if: startsWith(matrix.name, 'macos')
@@ -169,7 +172,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           VERSION: ${{ needs.check.outputs.version }}
         run: sh scripts/release/build-installer.sh --out-dir dist/release --notes "Clatterforge $VERSION"
-      - name: Package and smoke-test Unix standalone CLI
+      - name: Package and smoke-test Unix standalone CLI and Spark
         if: matrix.name == 'linux' || startsWith(matrix.name, 'macos')
         shell: bash
         env:
@@ -184,7 +187,8 @@ jobs:
           tar -xzf "$tarball" -C "$extract"
           bin_dir=$(find "$extract" -maxdepth 2 -type d -name bin | head -n 1)
           [ -n "$bin_dir" ] || { echo 'extracted bin dir not found' >&2; exit 1; }
-          python3 scripts/release/smoke-cli.py "$bin_dir" --expected-version "$VERSION"
+          PREFIX="$extract/installed" sh "$(dirname "$bin_dir")/install-cli.sh"
+          python3 scripts/release/smoke-cli.py "$extract/installed" --expected-version "$VERSION"
           rm -rf "$extract"
       # Installing is not evidence the app works: install what was just built and smoke-test it
       # (backend, frontend, one UI interaction) before anything is uploaded. See docs/RELEASE.md.

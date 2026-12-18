@@ -1,6 +1,6 @@
 # Architecture
 
-The main forge is a Rust host that runs on Windows, macOS and Linux. It owns durable SQLite state, objective intake, approvals, routing validation, resource admission, process supervision and evidence. The core is the same on every platform; process supervision, the optional verifier sandbox and startup integration use platform mechanisms (see [platform specifics](#platform-specifics)). The desktop/web interface and authenticated API/MCP expose that lifecycle. Sparks, separate lightweight Linux adapters (`clatterforge-edge`), use shared protocol types to forward narrowly allowed requests to the main forge.
+The main forge is a Rust host that runs on Windows, macOS and Linux. It owns durable SQLite state, objective intake, approvals, routing validation, resource admission, process supervision and evidence. The core is the same on every platform; process supervision, the optional verifier sandbox and startup integration use platform mechanisms (see [platform specifics](#platform-specifics)). The desktop/web interface and authenticated API/MCP expose that lifecycle. Sparks (`clatterforge-edge`) use shared protocol types to forward narrowly allowed requests to the main forge.
 
 Sparks are the lightweight remote pieces of Clatterforge: the `clatterforge-edge` adapter and the enrolled connections (bots, remote machines) that forward narrowly allowed calls to the main forge. They own no task state and cannot change forge settings. Code, binaries, CLI commands and API paths keep the `edge` name (`clatterforge-edge`, `edge-gateway`, `enrollment-*`, `/api/edge/...`) so existing installations keep working.
 
@@ -23,8 +23,8 @@ Gemma is an example local planner, not a hardcoded requirement. A profile pins m
 | Process identity after restart | PID and creation time | PID and start time from `/proc`; zombies count as exited | PID and start time from `proc_pidinfo`; zombies count as exited |
 | Optional verifier sandbox | Docker (digest-pinned image) or a Windows AppContainer | Docker | Docker |
 | Always-on host startup | Startup-folder shortcut (`manage-local-host.ps1`) | systemd user unit (`manage-local-host.sh`) | LaunchAgent (`manage-local-host.sh`); generated and linted, `launchctl bootstrap` not yet exercised |
-| Sparks (`clatterforge-edge`) | Builds; not exercised as a Spark | Supported and CI-built | Builds; not exercised as a Spark |
-| Hosted CI | Full test suite, managed-host test | Clippy, builds, library tests | None; the full suite is run locally before release |
+| Sparks (`clatterforge-edge`) | Standalone CLI ZIP, x64 | Standalone CLI tarball, x86_64 | Standalone CLI tarball, Apple silicon and Intel |
+| Hosted CI | Full test suite, managed-host test, CLI and Spark smoke | Clippy, builds, library tests, CLI and Spark smoke | CLI and Spark smoke on Apple silicon and Intel |
 
 A restarted supervisor adopts or reconciles only processes whose PID and start time match what it recorded, so a recycled PID is not mistaken for an owned process. See the [managed host runbook](runbook/managed-host.md) and the [sandbox runbook](runbook/sandbox.md).
 
