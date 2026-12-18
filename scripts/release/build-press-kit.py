@@ -1315,14 +1315,14 @@ Clatterforge is a local-first forge for coding agents across desktop, CLI (`clat
 | macOS Intel (desktop) | `Clatterforge_{cfg.version}_x64.dmg` | Signed with Developer ID, notarized, and self-updating via verified signature. |
 | Linux x86_64 (desktop) | `Clatterforge_{cfg.version}_amd64.AppImage` | Single-file self-updating build verified via signature (unsigned binary). |
 | Debian / Ubuntu (desktop) | `Clatterforge_{cfg.version}_amd64.deb` | `.deb` has no self-update channel yet; install new releases manually. |
-| Windows x64 (CLI) | `clatterforge-cli-{cfg.version}-x86_64-pc-windows-msvc.zip` | Ships `clatterforge.exe`, `clforge.exe`, `clatter.exe`, `install-cli.ps1`, and third-party notices. |
-| Linux / macOS (CLI) | `clatterforge-cli-{cfg.version}-<triple>.tar.gz` | Ships `clatterforge`, `clforge`, `clatter`, `install-cli.sh`, and third-party notices. |
+| Windows x64 (CLI) | `clatterforge-cli-{cfg.version}-x86_64-pc-windows-msvc.zip` | Ships `clatterforge.exe`, `clforge.exe`, `clatter.exe`, `clatterforge-edge.exe`, `install-cli.ps1`, and third-party notices. |
+| Linux / macOS (CLI) | `clatterforge-cli-{cfg.version}-<triple>.tar.gz` | Ships `clatterforge`, `clforge`, `clatter`, `clatterforge-edge`, `install-cli.sh`, and third-party notices. |
 
 ## Important Scope & Security Boundaries
 
 - Git worktrees isolate file edits, **not** processes; external coding CLIs still run under your account, profile, and network.
 - Optional verifier sandboxing supports Docker and Windows AppContainer.
-- Code signing currently applies to macOS builds; Windows and Linux binaries are unsigned while desktop update payloads remain signature-verified.
+- macOS desktop builds are code-signed and notarized. Desktop update payloads are signature-verified.
 
 ## Official Links
 
