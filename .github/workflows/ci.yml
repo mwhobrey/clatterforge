@@ -43,6 +43,8 @@ jobs:
       - name: Verify release press kit generator
         run: python scripts/test-press-kit.py
       - run: cargo +1.90.0 build --locked --workspace
+      - name: Verify CLI and Spark
+        run: python scripts/release/smoke-cli.py target/debug
       - name: Verify managed-host restart and isolation
         run: python scripts/test-managed-host.py target/debug/clatterforge.exe
 
@@ -58,7 +60,25 @@ jobs:
         run: bash -n scripts/*.sh
       - run: cargo +1.90.0 clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +1.90.0 build --locked -p clatterforge -p clatterforge-edge
+      - name: Verify CLI and Spark
+        run: python3 scripts/release/smoke-cli.py target/debug
       - run: cargo +1.90.0 test --locked --no-fail-fast -p clatterforge-protocol -p clatterforge --lib
+
+  macos-spark:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.90.0 --profile minimal
+      - run: cargo +1.90.0 build --locked -p clatterforge -p clatterforge-edge
+      - name: Verify CLI and Spark
+        run: python3 scripts/release/smoke-cli.py target/debug
 
   web:
     runs-on: ubuntu-latest

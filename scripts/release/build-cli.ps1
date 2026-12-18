@@ -3,7 +3,7 @@
 Builds and packages the standalone Clatterforge CLI archive for Windows (Issue #98).
 
 .DESCRIPTION
-Builds `clatterforge.exe`, `clforge.exe`, and `clatter.exe` with the static C runtime
+Builds the Clatterforge CLI commands and `clatterforge-edge.exe` with the static C runtime
 (`-C target-feature=+crt-static`), verifies none import `vcruntime140`/`msvcp140`, stages
 a per-user `install-cli.ps1` helper and legal notices, and emits a `.zip` + `.sha256`
 in `-OutDir`.
@@ -35,7 +35,7 @@ if (-not [IO.Path]::IsPathRooted($OutDir)) {
     $OutDir = [IO.Path]::GetFullPath((Join-Path (Get-Location).Path $OutDir))
 }
 
-$bins = @('clatterforge', 'clforge', 'clatter')
+$bins = @('clatterforge', 'clforge', 'clatter', 'clatterforge-edge')
 $releaseDir = Join-Path $TargetRoot 'release'
 
 if (-not $SkipBuild) {
@@ -46,7 +46,7 @@ if (-not $SkipBuild) {
     $env:RUSTFLAGS = (@($env:RUSTFLAGS, '-C target-feature=+crt-static') | Where-Object { $_ }) -join ' '
     Push-Location $repo
     try {
-        cargo build --release --locked --bin clatterforge --bin clforge --bin clatter
+        cargo build --release --locked -p clatterforge -p clatterforge-edge
         if ($LASTEXITCODE -ne 0) { throw 'standalone CLI build failed' }
     } finally {
         Pop-Location
@@ -86,7 +86,7 @@ try {
     $installScript = @'
 <#
 .SYNOPSIS
-Installs Clatterforge CLI executables (`clatterforge`, `clforge`, `clatter`) into the current user's profile.
+Installs the Clatterforge CLI and Spark executables into the current user's profile.
 #>
 [CmdletBinding()]
 param(
@@ -95,7 +95,7 @@ param(
     [switch]$Uninstall
 )
 $ErrorActionPreference = 'Stop'
-$bins = @('clatterforge.exe', 'clforge.exe', 'clatter.exe')
+$bins = @('clatterforge.exe', 'clforge.exe', 'clatter.exe', 'clatterforge-edge.exe')
 
 if ($Uninstall) {
     foreach ($b in $bins) {
@@ -131,7 +131,7 @@ if (-not $NoPath) {
     }
 }
 
-Write-Host "Installed clatterforge, clforge, and clatter into $InstallDir"
+Write-Host "Installed clatterforge, clforge, clatter, and clatterforge-edge into $InstallDir"
 Write-Host "Optional PowerShell completion + opt-in alias:  clforge completions powershell --alias forge | Out-File -Append `$PROFILE"
 '@
     [IO.File]::WriteAllText((Join-Path $payloadDir 'install-cli.ps1'), $installScript, [Text.UTF8Encoding]::new($false))

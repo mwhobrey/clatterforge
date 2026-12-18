@@ -47,6 +47,8 @@ Download the desktop installer or standalone CLI archive for your platform from 
 
 See the [CLI runbook](docs/runbook/cli.md) for daily-driver commands, opt-in shell completions, and hybrid local/HTTP mode.
 
+To connect an MCP client on Windows, macOS or Linux to a main forge, build or install `clatterforge-edge` (Spark) from a standalone CLI archive that includes it. See [Spark setup](docs/REMOTE_ACCESS.md#connect-a-spark).
+
 The Windows, macOS and AppImage builds update themselves; every update is signed and verified before it installs. Only the macOS builds are code-signed. Your state lives outside the install folder, so updates and uninstalls leave it alone.
 
 **To run real work you also need:**
@@ -71,7 +73,7 @@ On Windows, `scripts/demo.ps1` creates a throwaway repository, runs one task wit
 
 ## Status
 
-This is an **alpha**. Working today: the main forge on Windows, macOS and Linux, with installers whose updates are signed and verified (macOS builds are also code-signed and notarized); Linux edge clients; the web client; the HTTP and MCP interfaces; and an optional verifier sandbox (Docker, or a Windows AppContainer). Still in progress: Windows and Linux code signing, guided onboarding, and automatic recovery. The [release notes](docs/RELEASE.md) track the remaining gates.
+This is an **alpha**. It includes the main forge on Windows, macOS and Linux, the web client, the HTTP and MCP interfaces, and an optional verifier sandbox (Docker or a Windows AppContainer). Desktop updates are signed and verified. macOS desktop builds are also code-signed and notarized. The [release notes](docs/RELEASE.md) track the remaining gates.
 
 The Windows interface-loading defect in v0.1.0 was **fixed in v0.1.1** and checked in the native WebView2 window. Use the latest release; see [release verification and limits](docs/RELEASE.md).
 

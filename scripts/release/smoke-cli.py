@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Smoke-test all three Clatterforge CLI command names (`clatterforge`, `clforge`, `clatter`).
+"""Smoke-test the Clatterforge CLI commands and the Spark MCP adapter.
 
 Runs against a throwaway CLATTERFORGE_STATE directory and a disposable Git repository to
 verify multi-name invocation parity, read-only doctor checks, completions, empty status,
-and strict state isolation (never writes `.clatterforge/` inside the target repository).
+and strict state isolation. Spark uses a real enrollment against a disposable loopback forge.
 """
 
 from __future__ import annotations
@@ -11,9 +11,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 
@@ -70,6 +74,7 @@ def run_cli(
         text=True,
         encoding="utf-8",
         check=False,
+        timeout=30,
     )
 
 
@@ -173,13 +178,137 @@ def verify_binary(
         raise RuntimeError(f"{name} polluted disposable target repository with state folder")
 
 
+def verify_spark(bin_dir: Path, root: Path, expected_version: str | None) -> None:
+    forge = resolve_binary(bin_dir, "clatterforge")
+    spark = resolve_binary(bin_dir, "clatterforge-edge")
+    state = root / "forge"
+    home = root / "home"
+    client_dir = root / "spark-client"
+    client_dir.mkdir()
+    version = run_cli(spark, ["--version"], client_dir, client_dir / "state", client_dir)
+    version.check_returncode()
+    name, _, spark_version = version.stdout.strip().partition(" ")
+    if name != "clatterforge-edge" or not spark_version or (
+        expected_version and spark_version != expected_version.lstrip("v").strip()
+    ):
+        raise RuntimeError(f"Unexpected Spark version: {version.stdout.strip()!r}")
+    # Keep the credential file private through the enclosing temporary directory.
+    token_file = root / "spark enrollment.token"
+    created = run_cli(
+        forge, ["--local", "--by", "smoke", "--json", "spark", "create",
+                "--display-name", "Smoke Spark", "--operations", "inspect",
+                "--token-file", str(token_file)], root, state, home,
+    )
+    created.check_returncode()
+    client_id = json.loads(created.stdout)["enrollment"]["client_id"]
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    server = subprocess.Popen(
+        [str(forge), "--local", "serve", "--port", str(port)],
+        cwd=root, env=isolated_env(home, state), stdout=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if server.poll() is not None:
+                raise RuntimeError(f"Disposable forge exited with status {server.returncode}")
+            if (state / "serve-token").is_file():
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("Disposable forge did not become ready")
+
+        env = isolated_env(client_dir, client_dir / "state")
+        env["NO_PROXY"] = "127.0.0.1"
+        env["CONDUCTOR_EDGE_TOKEN"] = "ignored-because-token-file-takes-precedence"
+        env.pop("CF_ACCESS_CLIENT_ID", None)
+        env.pop("CF_ACCESS_CLIENT_SECRET", None)
+        with subprocess.Popen(
+            [str(spark), "--main-url", f"http://127.0.0.1:{port}", "--token-file",
+             str(token_file), "--timeout-ms", "3000"],
+            cwd=client_dir, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            text=True, encoding="utf-8",
+        ) as process:
+            assert process.stdin is not None and process.stdout is not None
+            replies = queue.Queue()
+
+            def read_stdout() -> None:
+                for line in process.stdout:
+                    replies.put(line)
+                replies.put("")
+
+            reader = threading.Thread(target=read_stdout, daemon=True)
+            reader.start()
+
+            def send(method: str, params: dict | None = None, request_id: int | None = None) -> dict:
+                message = {"jsonrpc": "2.0", "method": method}
+                if params is not None:
+                    message["params"] = params
+                if request_id is not None:
+                    message["id"] = request_id
+                process.stdin.write(json.dumps(message) + "\n")
+                process.stdin.flush()
+                if request_id is None:
+                    return {}
+                try:
+                    line = replies.get(timeout=15)
+                except queue.Empty:
+                    raise RuntimeError(f"Spark timed out responding to {method}") from None
+                if not line:
+                    raise RuntimeError(f"Spark closed stdout during {method}")
+                reply = json.loads(line)
+                if reply.get("id") != request_id:
+                    raise RuntimeError(f"Unexpected Spark reply to {method}: {reply!r}")
+                return reply
+
+            try:
+                handshake = send("initialize", {
+                    "protocolVersion": "2024-11-05", "capabilities": {},
+                    "clientInfo": {"name": "release-smoke", "version": "1"},
+                }, 1)["result"]
+                info = handshake["serverInfo"]
+                if info["name"] != name or info["version"] != spark_version:
+                    raise RuntimeError(f"Unexpected Spark server identity: {info!r}")
+                send("notifications/initialized")
+                tools = send("tools/list", {}, 2)["result"]["tools"]
+                if "conductor_list_tasks" not in {tool["name"] for tool in tools}:
+                    raise RuntimeError("Spark did not advertise conductor_list_tasks")
+                call = {"name": "conductor_list_tasks", "arguments": {"request_id": "spark-smoke"}}
+                result = send("tools/call", call, 3)["result"]["structuredContent"]
+                if result != {"tasks": [], "request_id": "spark-smoke"}:
+                    raise RuntimeError(f"Unexpected result from disposable forge: {result!r}")
+                run_cli(forge, ["--local", "--by", "smoke", "spark", "revoke", client_id,
+                                "--reason", "release smoke"], root, state, home).check_returncode()
+                denied = send("tools/call", call, 4)
+                if "was revoked" not in denied.get("error", {}).get("message", ""):
+                    raise RuntimeError(f"Spark did not propagate the forge's revocation: {denied!r}")
+                process.stdin.close()
+                if process.wait(timeout=10):
+                    raise RuntimeError(f"Spark did not exit cleanly: {process.returncode}")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+                reader.join()
+    finally:
+        if server.poll() is None:
+            server.terminate()
+        server.wait(timeout=10)
+
+    if any(client_dir.iterdir()):
+        raise RuntimeError("Spark wrote files to its client directory")
+    print("[ok] Spark completed MCP initialization, forwarded an authenticated call, and propagated revocation")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Smoke-test Clatterforge CLI binaries.")
     parser.add_argument(
         "bin_dir",
         nargs="?",
         default="target/debug",
-        help="Directory containing clatterforge, clforge, and clatter executables",
+        help="Directory containing the Clatterforge CLI and Spark executables",
     )
     parser.add_argument(
         "--expected-version",
@@ -189,7 +318,7 @@ def main() -> int:
     bin_dir = Path(args.bin_dir).resolve()
 
     with tempfile.TemporaryDirectory(prefix="clatterforge-cli-smoke-") as tmp:
-        tmp_path = Path(tmp)
+        tmp_path = Path(tmp).resolve()
         home_root = tmp_path / "home"
         home_root.mkdir(parents=True, exist_ok=True)
         repo_dir = tmp_path / "repo"
@@ -206,6 +335,7 @@ def main() -> int:
                 expected_version=args.expected_version,
             )
             print(f"[ok] {name} ({exe.name}) passed smoke checks")
+        verify_spark(bin_dir, tmp_path, args.expected_version)
 
     return 0
 
