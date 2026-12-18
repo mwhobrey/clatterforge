@@ -2,7 +2,7 @@
 class Clatterforge < Formula
   desc "Deterministic agent orchestration, multi-tier CLI routing, and verified execution"
   homepage "https://github.com/<owner>/clatterforge"
-  version "0.3.0"
+  version "0.3.1"
   license "Apache-2.0"
 
   on_macos do
