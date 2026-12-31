@@ -548,3 +548,54 @@ pub struct GetArtifactResponse {
     pub text: String,
     pub request_id: String,
 }
+
+/// What a handoff attached to a task is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffKind {
+    Report,
+    Verdict,
+    Note,
+}
+
+impl HandoffKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Report => "report",
+            Self::Verdict => "verdict",
+            Self::Note => "note",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::Report, Self::Verdict, Self::Note]
+            .into_iter()
+            .find(|kind| kind.as_str() == value)
+    }
+}
+
+/// A reviewer's opinion. It is advice only: it never approves, rejects or otherwise decides
+/// the task it is attached to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffVerdict {
+    Pass,
+    NeedsWork,
+    Blocked,
+}
+
+impl HandoffVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::NeedsWork => "needs_work",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::Pass, Self::NeedsWork, Self::Blocked]
+            .into_iter()
+            .find(|verdict| verdict.as_str() == value)
+    }
+}

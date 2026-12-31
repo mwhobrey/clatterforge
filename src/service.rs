@@ -1231,6 +1231,22 @@ fn matches_clear_scope(status: &str, scope: ClearScope) -> bool {
     }
 }
 
+/// Whether any engine holds a task with exactly this id.
+pub(crate) fn task_exists(tx: &Transaction<'_>, id: &str) -> Result<bool> {
+    for table in ["workflows", "agent_tasks", "orchestrations", "tasks"] {
+        if table_exists(tx, table)?
+            && tx.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1)"),
+                [id],
+                |r| r.get(0),
+            )?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn table_exists(tx: &Transaction<'_>, name: &str) -> Result<bool> {
     let found: Option<String> = tx
         .query_row(
@@ -1527,6 +1543,7 @@ impl DeletionSnapshot {
         let has_integrations = table_exists(tx, "source_integrations")?;
         let has_mcp_meta = table_exists(tx, "mcp_task_metadata")?;
         let has_mcp_idemp = table_exists(tx, "mcp_idempotency")?;
+        let has_handoffs = table_exists(tx, "handoffs")?;
 
         let mut dirs = Vec::new();
         let mut workflow_refs = Vec::new();
@@ -1599,6 +1616,10 @@ impl DeletionSnapshot {
             if has_mcp_idemp {
                 tx.execute("DELETE FROM mcp_idempotency WHERE task_id=?1", [id])?;
             }
+            if has_handoffs {
+                tx.execute("DELETE FROM handoffs WHERE task_id=?1", [id])?;
+            }
+            dirs.push(root.join(crate::handoff::DIRECTORY).join(id));
         }
 
         Ok(CleanupPlan {

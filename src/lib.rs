@@ -18,6 +18,7 @@ pub mod enrollment;
 pub mod execution;
 pub mod fixture;
 pub mod gateway;
+pub mod handoff;
 pub mod http_access;
 pub mod inference;
 pub mod integration;
