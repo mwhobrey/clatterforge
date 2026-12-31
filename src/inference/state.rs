@@ -254,18 +254,25 @@ fn database(path: &Path) -> Result<Connection> {
         std::fs::create_dir_all(parent)?;
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    // Retries keep this connection: reopening the file can take over a second on a loaded
+    // disk, which leaves only a few attempts before the deadline.
+    let connection = Connection::open(path)?;
+    // WAL initialization can return BUSY without invoking SQLite's busy handler.
+    connection.busy_timeout(Duration::ZERO)?;
     loop {
-        let result = (|| -> Result<Connection> {
-            let connection = Connection::open(path)?;
-            // WAL initialization can return BUSY without invoking SQLite's busy handler.
-            connection.busy_timeout(Duration::ZERO)?;
+        let result = (|| -> Result<()> {
             let version: u32 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             ensure!(version <= VERSION, "newer inference/coordinator schema");
-            connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA user_version=1;")?;
-            Ok(connection)
+            connection.execute_batch("PRAGMA journal_mode=WAL;")?;
+            // Setting user_version commits even when the value is unchanged, so only the
+            // first opener may do it; otherwise every opener competes for the write lock.
+            if version != VERSION {
+                connection.execute_batch("PRAGMA user_version=1;")?;
+            }
+            Ok(())
         })();
         match result {
-            Ok(connection) => {
+            Ok(()) => {
                 connection.busy_timeout(Duration::from_secs(5))?;
                 return Ok(connection);
             }
