@@ -41,6 +41,7 @@ Cancellation is revision-checked, with one tolerance: a stale revision is accept
 | `ui_server.rs` | Static compiled-GUI server with the same Host/Origin checks | None |
 | `logging.rs` | JSONL logs to stderr and a size-rotated file; stateless per-record appends, rotation under a lock file | `logs/clatterforge.jsonl` (+ `.1`-`.3`) |
 | `mcp.rs`, `gateway.rs`, `enrollment.rs` | MCP stdio adapter, loopback gateway for Sparks, enrolled Sparks (edge clients) | Enrollments, grants |
+| `handoff.rs` | Append-only reports, verdicts and notes attached to a task. Inert text outside the task record, so attaching never changes status, revision or evidence digest; removed with the task | `handoffs`, `handoff-artifacts/<task>/` |
 | `schedule.rs` | Durable scheduled submissions. A running `serve` fires due ones every 15 s through `conductor_submit_task` as the scheduling principal: grants are judged at fire time, nothing fires during a global stop, missed occurrences fire once, retries replay instead of duplicating | `scheduled_submissions`, `schedule_fires` |
 
 All tables live in `<state>/state.sqlite` unless noted. Session verification and other SQLite work in HTTP handlers run on the blocking pool, not on async workers.
