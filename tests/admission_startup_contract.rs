@@ -43,6 +43,18 @@ fn simultaneous_first_open_converges_without_losing_reservations() {
     }
 }
 
+/// Openers that needed the write lock here starved each other during a simultaneous first open.
+#[test]
+fn opening_an_initialized_database_does_not_need_the_write_lock() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("initialized.sqlite");
+    drop(Coordinator::open(&path).unwrap());
+    let writer = Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    Coordinator::open(&path).unwrap();
+    writer.execute_batch("ROLLBACK;").unwrap();
+}
+
 #[test]
 fn simultaneous_job_store_initialization_also_converges() {
     let temp = TempDir::new().unwrap();
