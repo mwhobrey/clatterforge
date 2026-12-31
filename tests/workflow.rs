@@ -4831,6 +4831,12 @@ fn rejected_review_comments_are_anchored_and_handed_to_the_repair_round() {
         recorded[0].excerpt, "fixed-a",
         "the host captures the candidate line"
     );
+    let shown = workflows.detail(&done.id, None).unwrap().workflow.unwrap();
+    assert_eq!(
+        shown["review_comments"],
+        serde_json::to_value(recorded).unwrap(),
+        "the detail view shows what the reviewer asked for"
+    );
 
     let retried = workflows
         .retry(
