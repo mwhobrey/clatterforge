@@ -367,6 +367,132 @@ async fn client_a_cannot_approve_client_bs_task_without_explicit_delegation() {
     let _ = main_process.wait();
 }
 
+/// Task ids resolve by unambiguous prefix, so the ownership check must run on the resolved
+/// id. Client A holds every decision operation in general and names Client B's tasks by an
+/// 8-character prefix: approve, reject, resume and cancel must all refuse on ownership, and
+/// none may change B's task.
+#[tokio::test]
+async fn client_a_cannot_act_on_client_bs_task_through_an_id_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture_repo(&dir.path().join("checkout"));
+    let state = dir.path().join("state");
+    let (repository_id, _) = Store::open(&state).unwrap().register(&repo).unwrap();
+
+    let operations = vec![
+        EnrollmentOperation::Inspect,
+        EnrollmentOperation::Submit,
+        EnrollmentOperation::Approve,
+        EnrollmentOperation::Reject,
+        EnrollmentOperation::Resume,
+        EnrollmentOperation::Cancel,
+    ];
+    let mut enrollments = Enrollments::open(&state).unwrap();
+    let (_client_a, token_a) = enrollments
+        .create(
+            "Client A",
+            "generic-mcp-client",
+            operations.clone(),
+            vec![],
+            "mike",
+        )
+        .unwrap();
+    let (_client_b, token_b) = enrollments
+        .create("Client B", "generic-mcp-client", operations, vec![], "mike")
+        .unwrap();
+
+    let (mut main_process, port) = start_main(&state);
+    let (mut edge_a, client_a_conn) = spawn_edge(port, &token_a).await;
+    let (mut edge_b, client_b_conn) = spawn_edge(port, &token_b).await;
+
+    let mut not_refused = Vec::new();
+    for tool in [
+        "conductor_approve",
+        "conductor_reject",
+        "conductor_resume",
+        "conductor_cancel_task",
+    ] {
+        let submitted = client_b_conn
+            .call_tool(
+                CallToolRequestParams::new("conductor_submit_task")
+                    .with_arguments(submit_args(&repository_id, &format!("B's task: {tool}"))),
+            )
+            .await
+            .expect("B can submit")
+            .structured_content
+            .expect("structured content");
+        let mut task = submitted["task"].clone();
+        if tool == "conductor_resume" {
+            // Resume only reaches the ownership check once the assignment is approved.
+            task = client_b_conn
+                .call_tool(
+                    CallToolRequestParams::new("conductor_approve").with_arguments(
+                        serde_json::json!({
+                            "task_id": task["id"],
+                            "revision": task["revision"],
+                            "digest": task["assignment_digest"],
+                            "principal": "irrelevant-the-server-overrides-this",
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    ),
+                )
+                .await
+                .expect("B can approve its own task")
+                .structured_content
+                .expect("structured content")["task"]
+                .clone();
+        }
+        let id = task["id"].as_str().unwrap();
+        let mut args = serde_json::json!({
+            "task_id": &id[..8],
+            "revision": task["revision"],
+            "principal": "irrelevant-the-server-overrides-this",
+        });
+        if matches!(tool, "conductor_approve" | "conductor_reject") {
+            args["digest"] = task["assignment_digest"].clone();
+        }
+        let outcome = client_a_conn
+            .call_tool(
+                CallToolRequestParams::new(tool).with_arguments(args.as_object().unwrap().clone()),
+            )
+            .await;
+        // Any other error means the call got past the ownership check and failed later.
+        let refused_on_ownership = matches!(
+            &outcome,
+            Err(error) if error.to_string().contains("initiated by a different enrolled client")
+        );
+        let after = client_b_conn
+            .call_tool(
+                CallToolRequestParams::new("conductor_get_task").with_arguments(
+                    serde_json::json!({"task_id": id, "preview_bytes": 0})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .expect("B can inspect its own task")
+            .structured_content
+            .expect("structured content")["task"]
+            .clone();
+        if !refused_on_ownership || after["revision"] != task["revision"] {
+            not_refused.push(tool);
+        }
+    }
+    client_a_conn.cancel().await.ok();
+    client_b_conn.cancel().await.ok();
+    let _ = edge_a.kill().await;
+    let _ = edge_b.kill().await;
+    let _ = main_process.kill();
+    let _ = main_process.wait();
+
+    assert!(
+        not_refused.is_empty(),
+        "an id prefix got past the ownership check on: {not_refused:?}"
+    );
+}
+
 /// A retried `conductor_submit_task` with the same (principal, workflow_id,
 /// idempotency_key) through the edge returns the already-created task instead of a
 /// duplicate - the same guarantee `tests/mcp.rs::submit_task_is_idempotent_within_this_

@@ -518,6 +518,8 @@ impl LocalBackend {
     /// no recorded `initiating_client` (created before this phase, or via CLI/HTTP) has
     /// nothing to check against and is allowed through unchanged - this closes a *new*
     /// cross-client gap, not a pre-existing one for tasks this phase never touched.
+    /// `task_id` must be the resolved id, never the caller's own string: ids also resolve by
+    /// prefix, and a prefix finds no recorded owner here.
     fn ensure_self_service_or_owned(
         &self,
         principal: &str,
@@ -1346,7 +1348,7 @@ impl ConductorBackend for LocalBackend {
             &current.id,
         )?;
         if grant.is_none() {
-            self.ensure_self_service_or_owned(&req.principal, &req.task_id)?;
+            self.ensure_self_service_or_owned(&req.principal, &current.id)?;
         }
         let grant = if operation == Operation::Submit {
             grant
@@ -1429,7 +1431,7 @@ impl ConductorBackend for LocalBackend {
             &current.id,
         )?;
         if grant.is_none() {
-            self.ensure_self_service_or_owned(&req.principal, &req.task_id)?;
+            self.ensure_self_service_or_owned(&req.principal, &current.id)?;
         }
         let by = grant
             .as_ref()
@@ -1508,7 +1510,7 @@ impl ConductorBackend for LocalBackend {
                 if grant.is_none()
                     && let Some(principal) = &req.principal
                 {
-                    self.ensure_self_service_or_owned(principal, &req.task_id)?;
+                    self.ensure_self_service_or_owned(principal, &current.id)?;
                 }
                 if is_agent_backend(&current.backend) {
                     if let Some(grant) = &grant {
@@ -1601,7 +1603,7 @@ impl ConductorBackend for LocalBackend {
         if grant.is_none()
             && let Some(principal) = &req.principal
         {
-            self.ensure_self_service_or_owned(principal, &req.task_id)?;
+            self.ensure_self_service_or_owned(principal, &current.id)?;
         }
         let by = grant
             .as_ref()
