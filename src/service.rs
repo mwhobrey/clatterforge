@@ -447,6 +447,10 @@ impl TaskService {
         let mut cancelled = Vec::new();
         let mut not_cancelled = Vec::new();
         for row in self.board()? {
+            // Nothing runs behind a record, and cancelling it would close it.
+            if row.backend == crate::store::RECORD_ONLY {
+                continue;
+            }
             // A running task advances its own revision (progress, phase changes), so the
             // revision read here can be stale by the time the cancel lands. An emergency
             // stop must not give up on exactly the tasks that are busiest: re-read and
@@ -535,6 +539,19 @@ impl TaskService {
             budget,
             execution_policy,
         )?;
+        self.fake_detail_of(task, None)
+    }
+
+    /// Creates a record-only task: see [`crate::store::RECORD_ONLY`].
+    pub fn create_record(
+        &mut self,
+        repository_id: &str,
+        objective: String,
+        acceptance: String,
+    ) -> Result<board::Detail> {
+        let task = self
+            .store
+            .create_record(repository_id, objective, acceptance)?;
         self.fake_detail_of(task, None)
     }
 

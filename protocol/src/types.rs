@@ -137,6 +137,8 @@ pub struct SubmitTaskRequest {
     /// remote caller can't supply the executable/verifier/scope directly).
     /// `"workflow-v1"` accepts an objective and workflow_profile; its pinned local model
     /// chooses the approved CLI workers and next stages.
+    /// `"record-only-v1"` records work done outside Clatterforge (`repository_id`, `objective`
+    /// and `acceptance`); it never runs and only holds handoffs until it is cancelled.
     pub backend: String,
     /// Caller-asserted identity. Not yet cryptographically verified over stdio local mode;
     /// over the edge path, the verified enrollment identity overrides this field entirely

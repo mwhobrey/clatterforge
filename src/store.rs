@@ -423,6 +423,29 @@ pub struct Task {
     pub approval: Option<Approval>,
     pub attempts: Vec<Attempt>,
     pub review: Option<Review>,
+    /// Who closed a record-only task, and when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<CancelRequest>,
+}
+
+/// Backend of a task that records work done outside Clatterforge. It has no workspace,
+/// policy or attempt and is never approved, run or retried; it exists to hold handoffs until
+/// someone closes it. `Assignment::validate` does not accept it, so a build that predates it
+/// refuses to run one too.
+pub const RECORD_ONLY: &str = "record-only-v1";
+
+impl Task {
+    pub fn is_record_only(&self) -> bool {
+        self.assignment.backend == RECORD_ONLY
+    }
+
+    pub(crate) fn ensure_runnable(&self) -> Result<()> {
+        ensure!(
+            !self.is_record_only(),
+            "record-only tasks are never approved or run; cancel the task to close it"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -588,8 +611,56 @@ impl Store {
         self.insert_assignment(assignment)
     }
 
+    /// Creates a record-only task. Reads nothing from the repository beyond its
+    /// registration, so commits made since then do not matter.
+    pub fn create_record(
+        &mut self,
+        repository_id: &str,
+        objective: String,
+        acceptance: String,
+    ) -> Result<Task> {
+        ensure!(
+            !objective.trim().is_empty() && !acceptance.trim().is_empty(),
+            "objective and acceptance criteria are required"
+        );
+        let repository = self.repository(repository_id)?;
+        let id = Uuid::new_v4().to_string();
+        self.insert(Assignment {
+            workspace: self.root.join("workspaces").join(&id),
+            id,
+            repository_id: repository_id.into(),
+            context: ContextPacket {
+                objective: objective.clone(),
+                repository_identity: repository.identity.clone(),
+                base: repository.base.clone(),
+                captured_at: now(),
+                budget_bytes: 0,
+                used_bytes: 0,
+                items: Vec::new(),
+                usable: false,
+                digest: crate::digest(b""),
+                trust: "none; no context is captured for a record-only task".into(),
+            },
+            repository,
+            objective,
+            acceptance,
+            backend: RECORD_ONLY.into(),
+            output_file: String::new(),
+            contents: String::new(),
+            fake_outcome: FakeOutcome::Success,
+            allowed_actions: Vec::new(),
+            verification: "none; the work happened outside Clatterforge".into(),
+            execution_policy: None,
+            codex: None,
+        })
+    }
+
     fn insert_assignment(&mut self, assignment: Assignment) -> Result<Task> {
         assignment.validate()?;
+        self.insert(assignment)
+    }
+
+    fn insert(&mut self, assignment: Assignment) -> Result<Task> {
         let task = Task {
             id: Uuid::new_v4().to_string(),
             revision: 1,
@@ -598,6 +669,7 @@ impl Store {
             approval: None,
             attempts: Vec::new(),
             review: None,
+            closed: None,
         };
         let tx = self
             .connection
@@ -731,6 +803,7 @@ impl Store {
     ) -> Result<Task> {
         let parent = self.root.join("workspaces");
         self.mutate(id, expected, "assignment_revised", |task| {
+            task.ensure_runnable()?;
             ensure!(
                 matches!(
                     task.status,
@@ -763,6 +836,7 @@ impl Store {
         approver: &str,
     ) -> Result<Task> {
         let task = self.task(id)?;
+        task.ensure_runnable()?;
         task.assignment.repository.revalidate()?;
         task.assignment
             .context
@@ -793,6 +867,7 @@ impl Store {
             .ensure_admission_allowed()?;
         ensure!(!by.trim().is_empty(), "operator label required");
         let task = self.task(id)?;
+        task.ensure_runnable()?;
         task.assignment.repository.revalidate()?;
         task.assignment
             .context
@@ -870,6 +945,21 @@ impl Store {
     }
 
     fn cancel_at(&mut self, id: &str, expected: u64, by: &str) -> Result<Task> {
+        if self.task(id)?.is_record_only() {
+            return self.mutate(id, expected, "closed", |task| {
+                ensure!(!by.trim().is_empty(), "cancellation requester is required");
+                ensure!(
+                    task.status == Status::AwaitingApproval,
+                    "record-only task is already closed"
+                );
+                task.closed = Some(CancelRequest {
+                    by: by.into(),
+                    at: now(),
+                });
+                task.status = Status::Cancelled;
+                Ok(())
+            });
+        }
         self.mutate(id, expected, "cancel_requested", |task| {
             ensure!(
                 matches!(

@@ -156,10 +156,10 @@ fn review_str(review: &Option<store::Review>) -> Option<String> {
 }
 
 fn fake_kind(backend: &str) -> &'static str {
-    if backend == "codex-exec-v1" {
-        "codex"
-    } else {
-        "fake"
+    match backend {
+        "codex-exec-v1" => "codex",
+        store::RECORD_ONLY => "record",
+        _ => "fake",
     }
 }
 
