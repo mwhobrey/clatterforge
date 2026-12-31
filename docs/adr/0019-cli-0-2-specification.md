@@ -72,7 +72,7 @@ Global flags apply across all commands:
 - `lease`: `list`, `acknowledge`.
 - `policy`: `create`, `show`, `revoke`, `hold-my-beer`.
 - `grant`: `list`, `show`, `create`, `revoke`.
-- `spark` (alias `enrollment`): `list`, `show`, `create`, `revoke`, `rotate-credential`, `effective-permissions`.
+- `spark` (alias `enrollment`): `list`, `show`, `create`, `set-operations`, `revoke`, `rotate-credential`, `effective-permissions`.
 - `session`: `list`, `revoke`, `revoke-all`.
 - `inference`: `capabilities`, `create`, `run`, `show`, `events`, `cancel`, `reconcile`, `registry-import`, `resources`, `release-resource`.
 - `host`: `serve`, `ui-serve`, `edge-gateway`, `mcp-serve`, `analytics` (with `serve`, `edge-gateway`, and `mcp-serve` also retained at top level so existing desktop sidecar, reverse-proxy tunnel, and MCP client configurations continue working unchanged).

@@ -1,13 +1,16 @@
 //! The handoff store: inert text attached to a task, kept outside the task record.
 
 use clatterforge::{
+    enrollment::namespaced_principal,
     handoff::{Handoff, Handoffs, MAX_PER_TASK, MAX_TEXT_BYTES, NewHandoff},
+    mcp::{AttachHandoffRequest, McpServer},
     process::ExecutionPolicy,
     repository::git,
     service::{ClearScope, TaskService},
     store::Store,
 };
 use clatterforge_protocol::{HandoffKind, HandoffVerdict};
+use rmcp::handler::server::wrapper::Parameters;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -295,4 +298,103 @@ fn deleting_or_clearing_a_task_removes_its_handoffs_and_no_others() {
     assert_eq!(store.list(&kept).unwrap().len(), 1);
     assert_eq!(files(&state, &kept), 1);
     assert!(refusal(&state, report(&deleted, "too late")).contains("no task id matches"));
+}
+
+fn request(task_id: &str, kind: HandoffKind, text: &str) -> AttachHandoffRequest {
+    AttachHandoffRequest {
+        task_id: task_id.into(),
+        kind,
+        text: text.into(),
+        verdict: (kind == HandoffKind::Verdict).then_some(HandoffVerdict::Pass),
+        evidence_digest: None,
+        in_reply_to: None,
+        idempotency_key: None,
+        principal: "agent".into(),
+        request_id: None,
+    }
+}
+
+#[tokio::test]
+async fn a_verdict_on_older_evidence_is_flagged_as_not_current() {
+    let (_dir, state, repository_id) = setup();
+    let id = reviewable_task(&state, &repository_id);
+    let digest = TaskService::open(&state)
+        .unwrap()
+        .detail(&id, None)
+        .unwrap()
+        .evidence_digest
+        .unwrap();
+    let server = McpServer::open(state).unwrap();
+    let mut current = Vec::new();
+    for (kind, reviewed) in [
+        (HandoffKind::Verdict, Some(digest.clone())),
+        (HandoffKind::Verdict, Some("0".repeat(64))),
+        (HandoffKind::Verdict, None),
+        (HandoffKind::Report, Some(digest)),
+    ] {
+        let response = server
+            .conductor_attach_handoff(Parameters(AttachHandoffRequest {
+                evidence_digest: reviewed,
+                ..request(&id, kind, "Looks right.")
+            }))
+            .await
+            .unwrap()
+            .0;
+        current.push(response.current);
+    }
+    assert_eq!(current, [Some(true), Some(false), None, None]);
+}
+
+#[tokio::test]
+async fn attaching_over_stdio_replays_a_key_and_never_edits_or_writes_as_an_enrolled_client() {
+    let (_dir, state, repository_id) = setup();
+    let id = proposed_task(&state, &repository_id);
+    let server = McpServer::open(state.clone()).unwrap();
+    let keyed = |text: &str| AttachHandoffRequest {
+        idempotency_key: Some("k".into()),
+        ..request(&id[..8], HandoffKind::Report, text)
+    };
+    let first = server
+        .conductor_attach_handoff(Parameters(keyed("first")))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(first.task_id, id, "a prefix resolves to the full id");
+    let again = server
+        .conductor_attach_handoff(Parameters(keyed("first")))
+        .await
+        .unwrap()
+        .0;
+    assert!(again.replayed && again.handoff_id == first.handoff_id);
+
+    let invalid = rmcp::model::ErrorCode::INVALID_PARAMS;
+    for (refused, why) in [
+        (keyed("rewritten"), "different handoff"),
+        (
+            request(&id, HandoffKind::Note, &"x".repeat(MAX_TEXT_BYTES + 1)),
+            "the limit is",
+        ),
+    ] {
+        let error = server
+            .conductor_attach_handoff(Parameters(refused))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, invalid, "{error:?}");
+        assert!(error.message.contains(why), "{error:?}");
+    }
+    let forged = AttachHandoffRequest {
+        principal: namespaced_principal("someone"),
+        ..request(&id, HandoffKind::Note, "not me")
+    };
+    let error = server
+        .conductor_attach_handoff(Parameters(forged))
+        .await
+        .err()
+        .unwrap();
+    assert!(error.message.contains("enrolled client"), "{error:?}");
+
+    let store = Handoffs::open(&state).unwrap();
+    assert_eq!(store.list(&id).unwrap().len(), 1);
+    assert_eq!(store.text(&id, &first.handoff_id).unwrap(), b"first");
 }

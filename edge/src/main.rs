@@ -13,13 +13,13 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use clatterforge_protocol::{
-    ApprovalRequirementsResponse, BackendError, CancelScheduleRequest, CancelTaskRequest,
-    CapabilitiesResponse, ConductorBackend, DecisionRequest, DecisionResponse, ErrorKind,
-    EvidenceSummaryRequest, EvidenceSummaryResponse, GetArtifactRequest, GetArtifactResponse,
-    GetTaskRequest, ListRepositoriesResponse, ListSchedulesResponse, ListTasksResponse,
-    ProposeTaskRequest, ProposeTaskResponse, RequestIdOnly, ResumeRequest, ResumeResponse,
-    ScheduleTaskRequest, ScheduleTaskResponse, StopStatusResponse, SubmitTaskRequest,
-    SubmitTaskResponse, TaskIdRequest, TaskResponse,
+    ApprovalRequirementsResponse, AttachHandoffRequest, AttachHandoffResponse, BackendError,
+    CancelScheduleRequest, CancelTaskRequest, CapabilitiesResponse, ConductorBackend,
+    DecisionRequest, DecisionResponse, ErrorKind, EvidenceSummaryRequest, EvidenceSummaryResponse,
+    GetArtifactRequest, GetArtifactResponse, GetTaskRequest, ListRepositoriesResponse,
+    ListSchedulesResponse, ListTasksResponse, ProposeTaskRequest, ProposeTaskResponse,
+    RequestIdOnly, ResumeRequest, ResumeResponse, ScheduleTaskRequest, ScheduleTaskResponse,
+    StopStatusResponse, SubmitTaskRequest, SubmitTaskResponse, TaskIdRequest, TaskResponse,
 };
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt,
@@ -377,6 +377,13 @@ impl ConductorBackend for RemoteBackend {
     ) -> Result<GetArtifactResponse, BackendError> {
         self.call("conductor_get_artifact", req).await
     }
+
+    async fn conductor_attach_handoff(
+        &self,
+        req: AttachHandoffRequest,
+    ) -> Result<AttachHandoffResponse, BackendError> {
+        self.call("conductor_attach_handoff", req).await
+    }
 }
 
 fn to_mcp_error(err: BackendError) -> McpError {
@@ -643,6 +650,25 @@ impl EdgeMcpServer {
     ) -> Result<Json<GetArtifactResponse>, McpError> {
         self.backend
             .conductor_get_artifact(req)
+            .await
+            .map(Json)
+            .map_err(to_mcp_error)
+    }
+
+    #[tool(
+        description = "Leave a report, verdict or note on an existing task for other agents \
+    or the operator to read. The text is stored as data and never executed: it does not change \
+    the task's status, revision or evidence digest, and a verdict (pass, needs_work or blocked) \
+    decides nothing. For a verdict pass the evidence_digest you reviewed; current=false in the \
+    response means the task has moved on since. Handoffs cannot be edited or removed one by \
+    one, so never include secrets. Refused during a global stop."
+    )]
+    async fn conductor_attach_handoff(
+        &self,
+        Parameters(req): Parameters<AttachHandoffRequest>,
+    ) -> Result<Json<AttachHandoffResponse>, McpError> {
+        self.backend
+            .conductor_attach_handoff(req)
             .await
             .map(Json)
             .map_err(to_mcp_error)

@@ -98,4 +98,9 @@ pub trait ConductorBackend {
         &self,
         req: GetArtifactRequest,
     ) -> Result<GetArtifactResponse, BackendError>;
+
+    async fn conductor_attach_handoff(
+        &self,
+        req: AttachHandoffRequest,
+    ) -> Result<AttachHandoffResponse, BackendError>;
 }

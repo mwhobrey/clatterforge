@@ -24,10 +24,10 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use clatterforge_protocol::{
-    BackendError, CancelScheduleRequest, CancelTaskRequest, ConductorBackend, DecisionRequest,
-    ErrorKind, EvidenceSummaryRequest, GetArtifactRequest, GetTaskRequest, ProposeTaskRequest,
-    RequestIdOnly, ResumeRequest, ScheduleTaskRequest, SetPrincipal, SubmitTaskRequest,
-    TaskIdRequest,
+    AttachHandoffRequest, BackendError, CancelScheduleRequest, CancelTaskRequest, ConductorBackend,
+    DecisionRequest, ErrorKind, EvidenceSummaryRequest, GetArtifactRequest, GetTaskRequest,
+    ProposeTaskRequest, RequestIdOnly, ResumeRequest, ScheduleTaskRequest, SetPrincipal,
+    SubmitTaskRequest, TaskIdRequest,
 };
 use serde::Deserialize;
 use std::{
@@ -2549,6 +2549,9 @@ async fn post_edge_tools_call(
             dispatch!(conductor_get_evidence_summary, EvidenceSummaryRequest)
         }
         "conductor_get_artifact" => dispatch!(conductor_get_artifact, GetArtifactRequest),
+        "conductor_attach_handoff" => {
+            dispatch_authenticated!(conductor_attach_handoff, AttachHandoffRequest)
+        }
         other => backend_error_response(BackendError::invalid_params_with(
             format!("unknown tool '{other}'"),
             serde_json::json!({"kind": "unknown_tool"}),
