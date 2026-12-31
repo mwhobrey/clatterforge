@@ -801,6 +801,13 @@ pub enum SparkCmd {
         #[arg(long)]
         reason: String,
     },
+    /// Replace the operations an existing Spark may use, effective on its next call.
+    SetOperations {
+        client: String,
+        /// The complete new list: inspect, submit, approve, reject, resume, cancel, attach.
+        #[arg(long, value_delimiter = ',', required = true)]
+        operations: Vec<String>,
+    },
     RotateCredential {
         client: String,
         #[arg(long)]
@@ -830,6 +837,9 @@ pub fn handle_spark(ctx: &CliContext, args: &SparkArgs) -> Result<()> {
             token_file.as_ref(),
         ),
         SparkCmd::Revoke { client, reason } => helpers::run_spark_revoke(ctx, client, reason),
+        SparkCmd::SetOperations { client, operations } => {
+            helpers::run_spark_set_operations(ctx, client, operations)
+        }
         SparkCmd::RotateCredential { client, token_file } => {
             helpers::run_spark_rotate(ctx, client, token_file.as_ref())
         }

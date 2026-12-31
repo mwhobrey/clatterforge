@@ -41,3 +41,13 @@ Copy the token file over a trusted channel to a private location readable by the
 ```
 
 Run `conductor_capabilities` from the MCP client to verify that the enrollment reaches the forge. Use `clatterforge spark effective-permissions <client>` on the forge to inspect scope, or `clatterforge --local --by operator spark revoke <client> --reason "client retired"` to revoke access.
+
+To change what an existing Spark may do, pass the complete new list. It applies to the client's next call and keeps the credential and repository scope:
+
+```text
+clatterforge --local --by operator spark set-operations <client> --operations inspect,attach
+```
+
+Operations are `inspect`, `submit`, `approve`, `reject`, `resume`, `cancel` and `attach`. `attach` lets a client leave reports, verdicts and notes on any task in its repositories, including tasks another client submitted. It cannot change or decide them.
+
+Upgrade the main forge before the Sparks, and add `attach` only after both are upgraded. A main forge from before this operation cannot read an enrollment that has it and refuses every Spark until it is gone, so remove `attach` from all enrollments, revoked ones included, before you roll back.

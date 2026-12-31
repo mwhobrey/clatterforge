@@ -27,6 +27,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "conductor_global_stop_status",
     "conductor_get_evidence_summary",
     "conductor_get_artifact",
+    "conductor_attach_handoff",
 ];
 
 pub const AUTHORIZATION_NOTE: &str = "If a standing grant (CLI-managed, never created/listed/modified \
@@ -444,6 +445,12 @@ impl SetPrincipal for CancelTaskRequest {
     }
 }
 
+impl SetPrincipal for AttachHandoffRequest {
+    fn set_principal(&mut self, client_id: &str) {
+        self.principal = client_id.to_string();
+    }
+}
+
 impl SetPrincipal for TaskIdRequest {
     fn set_principal(&mut self, client_id: &str) {
         self.principal = Some(client_id.to_string());
@@ -598,4 +605,49 @@ impl HandoffVerdict {
             .into_iter()
             .find(|verdict| verdict.as_str() == value)
     }
+}
+
+/// Leaves a report, verdict or note on an existing task. The text is stored, never
+/// interpreted: attaching does not change the task's status, revision or evidence digest,
+/// and a verdict decides nothing.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AttachHandoffRequest {
+    pub task_id: String,
+    pub kind: HandoffKind,
+    /// Up to 65536 bytes. Other agents read this, so never put a secret in it.
+    pub text: String,
+    /// Required when `kind` is `verdict`, refused otherwise.
+    #[serde(default)]
+    pub verdict: Option<HandoffVerdict>,
+    /// The task's `evidence_digest` that was reviewed. Lets readers see when a verdict is
+    /// about an older result.
+    #[serde(default)]
+    pub evidence_digest: Option<String>,
+    /// Id of the handoff on the same task that this one answers.
+    #[serde(default)]
+    pub in_reply_to: Option<String>,
+    /// Repeating a call with the same key returns the first handoff instead of adding another.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    /// Who is writing. Over the edge path the verified enrollment identity replaces it.
+    pub principal: String,
+    #[serde(default)]
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AttachHandoffResponse {
+    pub handoff_id: String,
+    pub task_id: String,
+    /// `handoff:<id>`.
+    pub artifact: String,
+    pub sha256: String,
+    pub bytes: u64,
+    /// True when `idempotency_key` matched an earlier call and nothing was added.
+    pub replayed: bool,
+    /// For a verdict that named an `evidence_digest`: whether that is still the task's
+    /// current one. `false` means the verdict is about an older result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<bool>,
+    pub request_id: String,
 }

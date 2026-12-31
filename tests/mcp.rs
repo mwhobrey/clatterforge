@@ -404,7 +404,7 @@ async fn capabilities_lists_every_tool_and_declares_known_limits() {
         caps.standing_delegation_supported,
         "Phase 2 added standing grants"
     );
-    assert_eq!(caps.tools.len(), 19);
+    assert_eq!(caps.tools.len(), 20);
     assert!(caps.tools.iter().any(|t| t == "conductor_submit_task"));
     assert!(caps.tools.iter().any(|t| t == "conductor_schedule_task"));
 }

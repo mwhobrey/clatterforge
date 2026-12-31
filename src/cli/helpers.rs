@@ -139,8 +139,9 @@ pub fn parse_enrollment_operations(values: &[String]) -> Result<Vec<EnrollmentOp
             "reject" => Ok(EnrollmentOperation::Reject),
             "resume" => Ok(EnrollmentOperation::Resume),
             "cancel" => Ok(EnrollmentOperation::Cancel),
+            "attach" => Ok(EnrollmentOperation::Attach),
             other => bail!(
-                "unknown operation '{other}' - expected one of inspect,submit,approve,reject,resume,cancel"
+                "unknown operation '{other}' - expected one of inspect,submit,approve,reject,resume,cancel,attach"
             ),
         })
         .collect()
@@ -1654,6 +1655,22 @@ pub fn run_spark_show(ctx: &CliContext, client: &str) -> Result<()> {
 pub fn run_spark_revoke(ctx: &CliContext, client: &str, reason: &str) -> Result<()> {
     let by = ctx.require_by()?;
     let enrollment = Enrollments::open(&ctx.state)?.revoke(client, by, reason)?;
+    if ctx.json {
+        print_pretty_json(&enrollment)
+    } else {
+        println!("{}", render_enrollment(&enrollment));
+        Ok(())
+    }
+}
+
+pub fn run_spark_set_operations(
+    ctx: &CliContext,
+    client: &str,
+    operations: &[String],
+) -> Result<()> {
+    let by = ctx.require_by()?;
+    let operations = parse_enrollment_operations(operations)?;
+    let enrollment = Enrollments::open(&ctx.state)?.set_operations(client, operations, by)?;
     if ctx.json {
         print_pretty_json(&enrollment)
     } else {

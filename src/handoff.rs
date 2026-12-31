@@ -37,6 +37,22 @@ pub struct Handoff {
     pub bytes: u64,
 }
 
+impl Handoff {
+    /// The label `conductor_get_artifact` names this handoff by.
+    pub fn artifact_label(&self) -> String {
+        format!("handoff:{}", self.id)
+    }
+
+    /// Whether a verdict still describes the task's current evidence. `None` when there is
+    /// nothing to compare: not a verdict, or one that named no digest.
+    pub fn current(&self, evidence_digest: Option<&str>) -> Option<bool> {
+        (self.kind == HandoffKind::Verdict)
+            .then_some(self.evidence_digest.as_deref())
+            .flatten()
+            .map(|reviewed| evidence_digest == Some(reviewed))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NewHandoff {
     /// The resolved task id, never a prefix.

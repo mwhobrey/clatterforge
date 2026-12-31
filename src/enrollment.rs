@@ -53,6 +53,9 @@ pub enum EnrollmentOperation {
     Reject,
     Resume,
     Cancel,
+    /// Leave a handoff (report, verdict or note) on a task in this client's repositories.
+    /// Decides nothing about the task, so it needs no grant and no ownership of the task.
+    Attach,
 }
 
 impl EnrollmentOperation {
@@ -64,6 +67,7 @@ impl EnrollmentOperation {
             Self::Reject => "reject",
             Self::Resume => "resume",
             Self::Cancel => "cancel",
+            Self::Attach => "attach",
         }
     }
 
@@ -91,6 +95,7 @@ impl EnrollmentOperation {
             "conductor_reject" => Some(Self::Reject),
             "conductor_resume" => Some(Self::Resume),
             "conductor_cancel_task" | "conductor_cancel_schedule" => Some(Self::Cancel),
+            "conductor_attach_handoff" => Some(Self::Attach),
             _ => None,
         }
     }
@@ -356,6 +361,41 @@ impl Enrollments {
         Ok(enrollment)
     }
 
+    /// Replaces what an existing enrollment may do. Like revocation, it applies to the
+    /// client's very next call; the credential and repository scope stay as they are.
+    /// A revoked enrollment can be changed too, and stays revoked: a build that predates an
+    /// operation cannot read any record naming it, so a rollback must be able to clear it.
+    pub fn set_operations(
+        &mut self,
+        client_id: &str,
+        operations: Vec<EnrollmentOperation>,
+        by: &str,
+    ) -> Result<Enrollment> {
+        ensure!(
+            !by.trim().is_empty(),
+            "changing an enrollment's operations needs an explicit by"
+        );
+        ensure!(
+            !operations.is_empty(),
+            "an enrollment needs at least one allowed operation - revoke it to remove access"
+        );
+        let names = |operations: &[EnrollmentOperation]| {
+            operations
+                .iter()
+                .map(|o| o.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let mut detail = String::new();
+        let enrollment = self.mutate(client_id, |e| {
+            detail = format!("{} -> {}", names(&e.allowed_operations), names(&operations));
+            e.allowed_operations = operations;
+            Ok(())
+        })?;
+        self.audit(client_id, "operations_changed", by, &detail)?;
+        Ok(enrollment)
+    }
+
     /// Issues a fresh credential for an existing, non-revoked enrollment, invalidating the
     /// previous one immediately - `verify` only ever matches the current `credential_hash`,
     /// so the old token stops working the instant this commits, not on some later expiry.
@@ -558,6 +598,46 @@ mod tests {
                 .rotate_credential(&enrollment.client_id, "mike")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn set_operations_replaces_them_keeps_the_credential_and_is_audited() {
+        let dir = state();
+        let mut enrollments = Enrollments::open(dir.path()).unwrap();
+        let (enrollment, token) = enrollments
+            .create(
+                "Tracker",
+                "generic-mcp-client",
+                vec![EnrollmentOperation::Inspect],
+                vec!["repo-identity".into()],
+                "mike",
+            )
+            .unwrap();
+        let id = &enrollment.client_id;
+        let wanted = vec![EnrollmentOperation::Inspect, EnrollmentOperation::Attach];
+        assert!(enrollments.set_operations(id, vec![], "mike").is_err());
+        assert!(enrollments.set_operations(id, wanted.clone(), " ").is_err());
+
+        enrollments
+            .set_operations(id, wanted.clone(), "mike")
+            .unwrap();
+        let VerifyOutcome::Valid(found) = enrollments.verify(&token).unwrap() else {
+            panic!("the credential must keep working");
+        };
+        assert_eq!(found.allowed_operations, wanted);
+        assert_eq!(found.repository_scope, enrollment.repository_scope);
+        let last = enrollments.audit_for(id).unwrap().pop().unwrap();
+        assert_eq!(last.event, "operations_changed");
+        assert_eq!(last.detail, "inspect -> inspect,attach");
+
+        enrollments.revoke(id, "mike", "done").unwrap();
+        enrollments
+            .set_operations(id, vec![EnrollmentOperation::Inspect], "mike")
+            .unwrap();
+        assert!(matches!(
+            enrollments.verify(&token).unwrap(),
+            VerifyOutcome::Revoked(_)
+        ));
     }
 
     #[test]
