@@ -19,6 +19,8 @@ use crate::{digest, now, open_sqlite_with_retry, runner};
 pub const MAX_TEXT_BYTES: usize = 65_536;
 pub const MAX_PER_TASK: usize = 50;
 pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
+/// `conductor_get_artifact` labels are this prefix and the handoff id.
+pub const ARTIFACT_PREFIX: &str = "handoff:";
 /// Under the state root, one directory per task and one file per handoff.
 pub(crate) const DIRECTORY: &str = "handoff-artifacts";
 
@@ -40,7 +42,23 @@ pub struct Handoff {
 impl Handoff {
     /// The label `conductor_get_artifact` names this handoff by.
     pub fn artifact_label(&self) -> String {
-        format!("handoff:{}", self.id)
+        format!("{ARTIFACT_PREFIX}{}", self.id)
+    }
+
+    /// What readers see in a listing: everything but the text.
+    pub fn listing(&self, evidence_digest: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "kind": self.kind,
+            "verdict": self.verdict,
+            "author": self.author,
+            "at": self.at,
+            "bytes": self.bytes,
+            "sha256": self.sha256,
+            "in_reply_to": self.in_reply_to,
+            "evidence_digest": self.evidence_digest,
+            "current": self.current(evidence_digest),
+        })
     }
 
     /// Whether a verdict still describes the task's current evidence. `None` when there is

@@ -72,7 +72,10 @@ pub struct TaskResponse {
     pub task: Value,
     /// `source_system`/`source_record_reference`/`correlation_id`/`follow_up_of` as stored
     /// by `conductor_submit_task` - every field `null` if the task has no recorded Phase 3
-    /// metadata (created before this phase, or outside MCP).
+    /// metadata (created before this phase, or outside MCP). `conductor_get_task` and its
+    /// two aliases add `handoffs`: id, kind, verdict, author, time, size and hash of each
+    /// handoff on the task, oldest first, without its text. Read one with
+    /// `conductor_get_artifact` and `handoff:<id>`.
     pub metadata: Value,
     pub request_id: String,
 }
@@ -511,6 +514,10 @@ pub struct EvidenceSummaryResponse {
     /// Optional host-observed coding-agent phase, activity and approved time limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<Value>,
+    /// The task's handoffs, as in `conductor_get_task`'s `metadata.handoffs`. Absent when
+    /// the main forge predates handoffs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoffs: Option<Vec<Value>>,
     pub request_id: String,
 }
 
@@ -521,7 +528,7 @@ pub struct EvidenceSummaryResponse {
 pub struct GetArtifactRequest {
     pub task_id: String,
     /// One of `conductor_get_evidence_summary`'s `available_artifacts` labels - typically
-    /// `"diff"`, `"verifier stdout"`, or `"verifier stderr"`.
+    /// `"diff"`, `"verifier stdout"`, `"verifier stderr"`, or `"handoff:<id>"`.
     pub artifact: String,
     /// Byte offset to resume from - pass back a previous response's `offset +
     /// shown_bytes` to continue reading where it left off.

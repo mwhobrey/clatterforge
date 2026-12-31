@@ -350,3 +350,157 @@ async fn a_reviewer_attaches_to_another_clients_task_and_can_do_nothing_else() {
         2
     );
 }
+
+/// The whole loop over the edge. Each side starts from a task id and a handoff id; nothing
+/// else passes between them.
+#[tokio::test]
+async fn agent_and_reviewer_trade_a_report_and_a_verdict_using_only_ids() {
+    use EnrollmentOperation::{Attach, Inspect, Submit};
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture_repo(&dir.path().join("checkout"));
+    let state = dir.path().join("state");
+    let (repository_id, _) = Store::open(&state).unwrap().register(&repo).unwrap();
+    let mut enrollments = Enrollments::open(&state).unwrap();
+    let mut enroll = |name: &str, operations: Vec<EnrollmentOperation>, scope: Vec<String>| {
+        enrollments
+            .create(name, "generic-mcp-client", operations, scope, "mike")
+            .unwrap()
+    };
+    let (_, agent_token) = enroll("Agent", vec![Inspect, Submit, Attach], vec![]);
+    let (tracker, tracker_token) = enroll("Tracker", vec![Inspect, Attach], vec![]);
+    let (_, outsider_token) = enroll("Outsider", vec![Inspect], vec!["elsewhere".into()]);
+    let (process, port) = start_main(&state);
+    let _forge = Forge(process);
+    let (_agent_edge, agent) = spawn_edge(port, &agent_token).await;
+    let (_tracker_edge, reviewer) = spawn_edge(port, &tracker_token).await;
+    let (_outsider_edge, outsider) = spawn_edge(port, &outsider_token).await;
+
+    let submitted = call(
+        &agent,
+        "conductor_submit_task",
+        Value::Object(submit_args(&repository_id, "Agent's task")),
+    )
+    .await
+    .unwrap();
+    let task_id = submitted["task"]["id"].as_str().unwrap().to_string();
+    let get_task = json!({"task_id": task_id});
+    let before = call(&agent, "conductor_get_task", get_task.clone())
+        .await
+        .unwrap();
+    assert_eq!(before["metadata"]["handoffs"], json!([]));
+
+    let report = "Résumé ✓: the parser now handles empty input.\n".repeat(400);
+    let attached = call(
+        &agent,
+        "conductor_attach_handoff",
+        json!({"task_id": task_id, "kind": "report", "text": report, "principal": "x"}),
+    )
+    .await
+    .unwrap();
+    let report_id = attached["handoff_id"].as_str().unwrap().to_string();
+
+    // Tracker knows the two ids. It reads the report page by page.
+    let mut read = String::new();
+    loop {
+        let page = call(
+            &reviewer,
+            "conductor_get_artifact",
+            json!({
+                "task_id": task_id,
+                "artifact": format!("handoff:{report_id}"),
+                "offset": read.len(),
+                "max_bytes": 1001,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page["total_bytes"], json!(report.len()));
+        read.push_str(page["text"].as_str().unwrap());
+        if page["has_more"] == json!(false) {
+            break;
+        }
+    }
+    assert_eq!(read, report, "pages never split a character");
+
+    let verdict = call(
+        &reviewer,
+        "conductor_attach_handoff",
+        json!({
+            "task_id": task_id,
+            "kind": "verdict",
+            "verdict": "needs_work",
+            "text": "Cover the whitespace-only case.",
+            "evidence_digest": "0".repeat(64),
+            "in_reply_to": report_id,
+            "principal": "x",
+        }),
+    )
+    .await
+    .unwrap();
+    let verdict_id = verdict["handoff_id"].as_str().unwrap();
+
+    // The agent finds the reply on its own task, then reads it.
+    let seen = call(&agent, "conductor_get_task", get_task).await.unwrap();
+    assert_eq!(seen["task"]["revision"], before["task"]["revision"]);
+    let listed = seen["metadata"]["handoffs"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0]["id"], json!(report_id));
+    let reply = &listed[1];
+    assert_eq!(reply["id"], json!(verdict_id));
+    assert_eq!(reply["in_reply_to"], json!(report_id));
+    assert_eq!(reply["verdict"], json!("needs_work"));
+    assert_eq!(
+        reply["author"],
+        json!(enrollment::namespaced_principal(&tracker.client_id))
+    );
+    assert_eq!(
+        reply["current"],
+        json!(false),
+        "the verdict names evidence this task does not have"
+    );
+    assert!(
+        !seen.to_string().contains("whitespace-only"),
+        "a listing never carries the text"
+    );
+    let summary = call(
+        &agent,
+        "conductor_get_evidence_summary",
+        json!({"task_id": task_id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary["handoffs"], seen["metadata"]["handoffs"]);
+    let label = json!(format!("handoff:{verdict_id}"));
+    assert!(
+        summary["available_artifacts"]
+            .as_array()
+            .unwrap()
+            .contains(&label)
+    );
+    let artifact = json!({"task_id": task_id, "artifact": label});
+    let text = call(&agent, "conductor_get_artifact", artifact.clone())
+        .await
+        .unwrap();
+    assert_eq!(text["text"], json!("Cover the whitespace-only case."));
+
+    // Ids are not a way around repository scope or into another task.
+    let refused = call(&outsider, "conductor_get_artifact", artifact)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("no task id matches"), "{refused}");
+    let other = call(
+        &agent,
+        "conductor_submit_task",
+        Value::Object(submit_args(&repository_id, "Another task")),
+    )
+    .await
+    .unwrap();
+    let refused = call(
+        &agent,
+        "conductor_get_artifact",
+        json!({"task_id": other["task"]["id"], "artifact": label}),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("no handoff"), "{refused}");
+}

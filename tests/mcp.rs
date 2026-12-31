@@ -486,7 +486,9 @@ async fn submission_metadata_round_trips_through_get_task() {
         .await
         .unwrap()
         .0;
-    assert_eq!(fetched.metadata, submitted.metadata);
+    let mut expected = submitted.metadata;
+    expected["handoffs"] = json!([]);
+    assert_eq!(fetched.metadata, expected);
 }
 
 #[tokio::test]
