@@ -142,6 +142,82 @@ fn activity_attempt(
     (dir, state, agents, task)
 }
 
+/// Blocks until the worker process has been spawned, which is later than `Running`: that
+/// status is recorded before the worktree is prepared.
+fn wait_for_agent_process(state: &Path, id: &str) {
+    let agents = Agents::open(state).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !agents
+        .routing(id)
+        .unwrap()
+        .iter()
+        .any(|event| event.stage == "generation_launched")
+    {
+        assert!(
+            std::time::Instant::now() < until,
+            "the agent process never started: {:?}",
+            agents.task(id).unwrap()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Runs an attempt that is cancelled the instant its `stage` event is recorded. The trigger
+/// writes what `Agents::cancel` writes, so the cancel lands between two exact steps.
+fn run_cancelled_at(stage: &str) -> (TempDir, Agents, clatterforge::agents::AgentTask) {
+    let (dir, state, mut agents, approved) = activity_attempt("fix the result", 5_000, None);
+    rusqlite::Connection::open(state.join("state.sqlite"))
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER cancel_at_stage AFTER INSERT ON agent_routing
+             WHEN NEW.stage = '{stage}'
+             BEGIN
+               UPDATE agent_tasks SET revision = revision + 1, record = json_set(
+                 record,
+                 '$.revision', revision + 1,
+                 '$.cancel_requested', json('true'),
+                 '$.status', CASE json_extract(record, '$.status')
+                   WHEN 'approved' THEN 'cancelled'
+                   ELSE json_extract(record, '$.status') END
+               ) WHERE id = NEW.task_id;
+             END;"
+        ))
+        .unwrap();
+    let done = agents.run(&approved.id, approved.revision).unwrap();
+    assert!(done.cancel_requested, "the cancel never landed: {done:?}");
+    (dir, agents, done)
+}
+
+#[test]
+fn a_cancel_seen_before_the_agent_spawns_starts_no_process() {
+    for stage in ["admission_checked", "workspace_prepared"] {
+        let (_dir, agents, done) = run_cancelled_at(stage);
+        assert_eq!(done.status, AgentStatus::Cancelled, "{stage}: {done:?}");
+        assert!(done.execution.is_none(), "{stage}: {done:?}");
+        let routing = agents.routing(&done.id).unwrap();
+        assert!(
+            routing.iter().all(|event| event.process_id.is_none()),
+            "{stage}: {routing:?}"
+        );
+    }
+}
+
+#[test]
+fn a_cancel_seen_before_the_verifier_spawns_starts_no_verifier() {
+    let (_dir, agents, done) = run_cancelled_at("scope_checked");
+    assert_eq!(done.status, AgentStatus::Cancelled, "{done:?}");
+    assert_eq!(done.execution.as_ref().unwrap().outcome, "succeeded");
+    assert!(done.verification.is_none(), "{done:?}");
+    assert!(done.patch.is_some(), "the finished work must be retained");
+    assert!(
+        agents
+            .routing(&done.id)
+            .unwrap()
+            .iter()
+            .all(|event| event.stage != "verification_launched")
+    );
+}
+
 fn phase_progress(
     state: &Path,
     id: &str,
@@ -779,10 +855,9 @@ fn real_global_stop_cli_terminates_a_genuinely_running_agent_process() {
         .spawn()
         .unwrap();
 
-    // Give the fake agent a moment to actually be spawned and hanging
-    // before the real global-stop entry point is invoked from a second,
-    // independent process.
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    // The fake agent must actually be spawned and hanging before the real
+    // global-stop entry point is invoked from a second, independent process.
+    wait_for_agent_process(&state, &task_id);
     let stop = Command::new(env!("CARGO_BIN_EXE_clatterforge"))
         .arg("--state")
         .arg(&state)
@@ -880,11 +955,11 @@ fn cancelling_a_hung_agent_process_stops_it_and_lands_at_cancelled() {
         agents.run(&id, revision).unwrap()
     });
 
-    // Give the fake agent a moment to actually be spawned and hanging,
-    // then request cancellation from a second, independent handle - the
+    // Wait for the fake agent to actually be spawned and hanging, then
+    // request cancellation from a second, independent handle - the
     // same discipline the rest of this codebase's concurrency tests use
     // (a real second thread/process, not a simulated flag flip).
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    wait_for_agent_process(&state, &approved.id);
     // The runner keeps advancing the revision while it starts the agent, so a
     // cancel against a just-read revision can be refused as stale: re-read and
     // retry, as an operator would.
@@ -1817,7 +1892,7 @@ fn real_global_stop_cli_terminates_a_genuinely_running_codex_coding_process() {
         .spawn()
         .unwrap();
 
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    wait_for_agent_process(&state, &task_id);
     let stop = Command::new(env!("CARGO_BIN_EXE_clatterforge"))
         .arg("--state")
         .arg(&state)

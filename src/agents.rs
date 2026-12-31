@@ -2251,7 +2251,9 @@ impl Agents {
     /// `cancel_requested`) never competes over the same transition, so
     /// re-reading here cannot silently clobber a conflicting change the
     /// way blindly reusing a stale revision across a multi-second
-    /// `OwnedProcess::wait` would.
+    /// `OwnedProcess::wait` would. The read happens inside the write
+    /// transaction, so a `cancel` from another process is either already
+    /// visible to `change` or lands after this commit; it never conflicts.
     fn mutate_current(
         &mut self,
         id: &str,
@@ -2259,13 +2261,22 @@ impl Agents {
         handler: &str,
         change: impl FnOnce(&mut AgentTask) -> Result<()>,
     ) -> Result<AgentTask> {
-        let revision = self.task(id)?.revision;
-        self.mutate(id, revision, stage, handler, change)
+        self.mutate_at(id, None, stage, handler, change)
     }
     fn mutate(
         &mut self,
         id: &str,
         revision: u64,
+        stage: &str,
+        handler: &str,
+        change: impl FnOnce(&mut AgentTask) -> Result<()>,
+    ) -> Result<AgentTask> {
+        self.mutate_at(id, Some(revision), stage, handler, change)
+    }
+    fn mutate_at(
+        &mut self,
+        id: &str,
+        expected: Option<u64>,
         stage: &str,
         handler: &str,
         change: impl FnOnce(&mut AgentTask) -> Result<()>,
@@ -2278,7 +2289,10 @@ impl Agents {
                 r.get(0)
             })?;
         let mut task: AgentTask = serde_json::from_str(&record)?;
-        ensure!(task.revision == revision, "revision conflict");
+        ensure!(
+            expected.is_none_or(|revision| task.revision == revision),
+            "revision conflict"
+        );
         change(&mut task)?;
         task.revision += 1;
         let record = serde_json::to_string(&task)?;
@@ -3110,6 +3124,15 @@ impl Agents {
                     ),
                 )));
             }
+            if self.task(id)?.cancel_requested {
+                return Ok(Some((
+                    AgentStatus::Cancelled,
+                    format!(
+                        "cancelled before workspace setup step {} started; the worker did not start",
+                        index + 1
+                    ),
+                )));
+            }
             let handle = OwnedProcess::spawn(
                 &mut command,
                 65536,
@@ -3570,10 +3593,16 @@ impl Agents {
     }
     fn execute(&mut self, id: &str, owner: &ProcessIdentity) -> Result<AgentTask> {
         let task = self.mutate_current(id, "execution_selected", "Agents::execute", |t| {
-            t.status = AgentStatus::Running;
-            t.owner = Some(owner.clone());
+            // A cancel that landed after admission already made the task terminal.
+            if !t.cancel_requested {
+                t.status = AgentStatus::Running;
+                t.owner = Some(owner.clone());
+            }
             Ok(())
         })?;
+        if task.cancel_requested {
+            return self.finish_cancelled_before(id, "the attempt started");
+        }
         let created = self.prepare_workspace(&task)?;
         self.routing_note(
             id,
@@ -3692,6 +3721,9 @@ impl Agents {
         } else {
             prompt
         };
+        if self.task(id)?.cancel_requested {
+            return self.finish_cancelled_before(id, "the agent process started");
+        }
         // The catalog probe launches the pinned CLI, so re-check the pin first: a CLI that
         // updated in place after approval must not run. The window between this check and the
         // spawn is not atomic.
@@ -3825,6 +3857,10 @@ impl Agents {
             }
             _ => 65_536,
         };
+        // The catalog probe can take seconds. A cancel after this check is seen by the wait.
+        if self.task(id)?.cancel_requested {
+            return self.finish_cancelled_before(id, "the agent process started");
+        }
         let handle = OwnedProcess::spawn(
             &mut process,
             capture_cap,
@@ -4056,6 +4092,10 @@ impl Agents {
                     &task.assignment.spec.allowed_files,
                 )
             });
+        if self.task(id)?.cancel_requested {
+            self.retain_partial_patch(id)?;
+            return self.finish_cancelled_before(id, "independent verification started");
+        }
         let verify_handle = OwnedProcess::spawn(
             &mut verify_command,
             65536,
@@ -4155,6 +4195,13 @@ impl Agents {
             }
         });
         self.finish(id, status, error)
+    }
+    fn finish_cancelled_before(&mut self, id: &str, step: &str) -> Result<AgentTask> {
+        self.finish(
+            id,
+            AgentStatus::Cancelled,
+            Some(format!("cancelled before {step}")),
+        )
     }
     fn finish(
         &mut self,
@@ -4984,6 +5031,148 @@ gemini-4-argon-medium\tGemini 4 Argon (Medium)\n";
         assert_eq!(
             retried.attempt_history[0].model.as_deref(),
             Some("gemini-4-argon-medium")
+        );
+    }
+
+    struct RacingCancel {
+        lock: Connection,
+        canceller: Agents,
+        id: String,
+        revision: u64,
+    }
+    thread_local! {
+        static RACING_CANCEL: std::cell::RefCell<Option<RacingCancel>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Lands a real `Agents::cancel` at the exact point where `agents` first waits for the
+    /// write lock: after anything it read outside its transaction, before the transaction
+    /// opens. SQLite calls the busy handler there, so no sleep or second thread is needed.
+    fn cancel_when_next_write_opens(agents: &mut Agents, task: &AgentTask) {
+        let lock = Connection::open(agents.root.join("state.sqlite")).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        RACING_CANCEL.set(Some(RacingCancel {
+            lock,
+            canceller: Agents::open(&agents.root).unwrap(),
+            id: task.id.clone(),
+            revision: task.revision,
+        }));
+        agents
+            .connection
+            .busy_handler(Some(|_| {
+                let Some(mut race) = RACING_CANCEL.take() else {
+                    return false;
+                };
+                race.lock.execute_batch("ROLLBACK").unwrap();
+                race.canceller.cancel(&race.id, race.revision).unwrap();
+                true
+            }))
+            .unwrap();
+    }
+
+    fn approved_task(root: &Path) -> (Agents, AgentTask) {
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        git(&repo, &["init", "-b", "main"]).unwrap();
+        fs::write(repo.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn x() -> i32 { 0 }\n").unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let mut agents = Agents::open(&root.join("state")).unwrap();
+        let task = agents
+            .create(
+                AgentSpec {
+                    agentlet: None,
+                    repository: repo,
+                    objective: "update x".into(),
+                    acceptance: "passes".into(),
+                    allowed_files: vec!["src/lib.rs".into()],
+                    verification_files: vec!["Cargo.toml".into()],
+                    verify_executable: exe.clone(),
+                    verify_args: vec![],
+                    target: "agy".into(),
+                    model: "gemini-4-argon-medium".into(),
+                    generation_timeout_ms: 5_000,
+                    generation_idle_timeout_ms: None,
+                    verification_timeout_ms: 5_000,
+                    soft_timeouts: false,
+                    effort: None,
+                    sandbox: None,
+                    worker_env: None,
+                    workspace_setup: None,
+                    context_files: Vec::new(),
+                    context_allocation: None,
+                    testgen_falsification_cases: Vec::new(),
+                },
+                AgentBackend::Agy(AgyAgentPolicy {
+                    executable: Executable::new(&exe).unwrap(),
+                    version: "1.5.3".into(),
+                    model: "gemini-4-argon-medium".into(),
+                }),
+            )
+            .unwrap();
+        let digest = task.assignment.digest().unwrap();
+        let approved = agents
+            .approve(&task.id, task.revision, &digest, "test")
+            .unwrap();
+        (agents, approved)
+    }
+
+    #[test]
+    fn a_cancel_racing_the_start_of_an_attempt_ends_cancelled_without_a_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agents, approved) = approved_task(dir.path());
+        cancel_when_next_write_opens(&mut agents, &approved);
+
+        // `run` records any error returned here as `Unknown`.
+        let done = agents
+            .execute(&approved.id, &current_identity().unwrap())
+            .unwrap();
+
+        assert!(RACING_CANCEL.take().is_none(), "the race never happened");
+        assert_eq!(done.status, AgentStatus::Cancelled, "{done:?}");
+        assert!(done.cancel_requested);
+        assert!(done.execution.is_none());
+        assert!(!done.assignment.workspace.exists());
+        assert!(
+            agents
+                .routing(&approved.id)
+                .unwrap()
+                .iter()
+                .all(|event| event.process_id.is_none())
+        );
+    }
+
+    #[test]
+    fn an_explicit_revision_still_conflicts_with_a_racing_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agents, approved) = approved_task(dir.path());
+        cancel_when_next_write_opens(&mut agents, &approved);
+
+        let error = agents
+            .mutate(&approved.id, approved.revision, "test", "test", |_| Ok(()))
+            .unwrap_err();
+
+        assert!(RACING_CANCEL.take().is_none(), "the race never happened");
+        assert!(crate::is_revision_conflict(&error), "{error:#}");
+        assert_eq!(
+            agents.task(&approved.id).unwrap().status,
+            AgentStatus::Cancelled
         );
     }
 }
