@@ -623,6 +623,11 @@ impl Store {
             !objective.trim().is_empty() && !acceptance.trim().is_empty(),
             "objective and acceptance criteria are required"
         );
+        // `Assignment::validate` does not run for a record, so bound what a client can store.
+        ensure!(
+            objective.len() <= 4096 && acceptance.len() <= 4096,
+            "objective and acceptance criteria are limited to 4096 bytes each; attach longer text as a handoff"
+        );
         let repository = self.repository(repository_id)?;
         let id = Uuid::new_v4().to_string();
         self.insert(Assignment {

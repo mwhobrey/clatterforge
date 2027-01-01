@@ -295,6 +295,16 @@ fn every_engine_entry_point_refuses_a_record() {
             .create_record(&repository_id, " ".into(), "x".into())
             .is_err()
     );
+    let (full, over) = ("x".repeat(4096), "x".repeat(4097));
+    for (objective, acceptance) in [(&over, &full), (&full, &over)] {
+        let error = store
+            .create_record(&repository_id, objective.clone(), acceptance.clone())
+            .unwrap_err();
+        assert!(error.to_string().contains("4096"), "{error:#}");
+    }
+    store
+        .create_record(&repository_id, full.clone(), full)
+        .unwrap();
 
     // Tasks stored before `closed` existed still load, and unclosed ones do not carry it.
     let open: Value = serde_json::to_value(record(&mut store).unwrap()).unwrap();
