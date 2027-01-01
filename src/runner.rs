@@ -185,6 +185,7 @@ impl Store {
 
     pub fn run(&mut self, id: &str, expected: u64) -> Result<Task> {
         let initial = self.task(id)?;
+        initial.ensure_runnable()?;
         ensure!(initial.revision == expected, "revision conflict");
         ensure!(
             initial.status == Status::Approved,

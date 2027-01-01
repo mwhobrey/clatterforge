@@ -50,4 +50,6 @@ clatterforge --local --by operator spark set-operations <client> --operations in
 
 Operations are `inspect`, `submit`, `approve`, `reject`, `resume`, `cancel` and `attach`. `attach` lets a client leave reports, verdicts and notes on any task in its repositories, including tasks another client submitted. It cannot change or decide them.
 
+To hand off work done outside Clatterforge, submit a task with backend `record-only-v1` and a `repository_id`, `objective` and `acceptance`. It is never approved, run or verified. It holds handoffs until `conductor_cancel_task` closes it, and closing it says nothing about whether the work was accepted.
+
 Upgrade the main forge before the Sparks, and add `attach` only after both are upgraded. A main forge from before this operation cannot read an enrollment that has it and refuses every Spark until it is gone, so remove `attach` from all enrollments, revoked ones included, before you roll back.
